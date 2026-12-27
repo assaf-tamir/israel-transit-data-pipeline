@@ -68,6 +68,70 @@ def test_malformed_only_batch_flushes_dlq_before_commit(monkeypatch, consumer):
     ]
 
 
+class FakeDlqProducer:
+    """Fake Kafka producer that exercises DeadLetterWriter delivery callbacks and flush counts."""
+
+    def __init__(self, *, pending: int = 0, error: str | None = None):
+        self._pending = pending
+        self._error = error
+        self._callbacks = []
+        self.produced = []
+
+    def produce(self, topic, value, on_delivery=None):
+        self.produced.append((topic, value))
+        if on_delivery is not None:
+            self._callbacks.append(on_delivery)
+
+    def flush(self, timeout):
+        callbacks, self._callbacks = self._callbacks, []
+        for callback in callbacks:
+            callback(self._error, None)
+        return self._pending
+
+
+def test_dlq_pending_flush_prevents_commit(monkeypatch, consumer):
+    consumer.poll.side_effect = consumer.stream(message(b"bad JSON"))
+    fake_producer = FakeDlqProducer(pending=1)
+    monkeypatch.setattr(es_consumer, "make_producer", lambda: fake_producer)
+    monkeypatch.setattr(es_consumer, "setup_logging", lambda: None)
+
+    with pytest.raises(RuntimeError, match="1 pending"):
+        es_consumer.run_consumer()
+
+    assert len(fake_producer.produced) == 1
+    consumer.commit.assert_not_called()
+    consumer.close.assert_called_once()
+
+
+def test_dlq_async_delivery_failure_prevents_commit_even_when_flush_returns_zero(
+    monkeypatch, consumer
+):
+    consumer.poll.side_effect = consumer.stream(message(b"bad JSON"))
+    fake_producer = FakeDlqProducer(pending=0, error="broker unavailable")
+    monkeypatch.setattr(es_consumer, "make_producer", lambda: fake_producer)
+    monkeypatch.setattr(es_consumer, "setup_logging", lambda: None)
+
+    with pytest.raises(RuntimeError, match=r"1 failed.*broker unavailable"):
+        es_consumer.run_consumer()
+
+    assert len(fake_producer.produced) == 1
+    consumer.commit.assert_not_called()
+    consumer.close.assert_called_once()
+
+
+def test_dlq_successful_retry_commits_offsets(monkeypatch, consumer):
+    consumer.poll.side_effect = consumer.stream(message(b"bad JSON"))
+    fake_producer = FakeDlqProducer(pending=0, error=None)
+    monkeypatch.setattr(es_consumer, "make_producer", lambda: fake_producer)
+    monkeypatch.setattr(es_consumer, "setup_logging", lambda: None)
+
+    es_consumer.run_consumer()
+
+    assert len(fake_producer.produced) == 1
+    consumer.commit.assert_called_once_with(asynchronous=False)
+    consumer.close.assert_called_once()
+
+
 def test_disk_failure_closes_consumer_without_commit(monkeypatch, consumer):
     consumer.poll.side_effect = consumer.stream(message(b"{}"))
     monkeypatch.setattr(landing_consumer, "setup_logging", lambda: None)

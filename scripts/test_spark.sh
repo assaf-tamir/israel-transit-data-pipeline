@@ -8,4 +8,4 @@ MSYS_NO_PATHCONV=1 docker run --rm -u root -v "$(pwd):/work" -w /work --entrypoi
   transit-pipeline/spark:local -c '
     pip install -q pytest==8.3.4 2>/dev/null
     export PYTHONPATH=/work:/opt/spark/python:$(ls /opt/spark/python/lib/py4j-*.zip)
-    python3 -m pytest -q -p no:cacheprovider tests/test_spark_transforms.py'
+    python3 -m pytest -q -c /work/pyproject.toml -p no:cacheprovider tests/test_spark_transforms.py'

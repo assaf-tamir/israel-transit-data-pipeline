@@ -116,14 +116,33 @@ def extract(day: date) -> None:
 
     with http_session() as session:
         planned = openbus.fetch_planned_rides(session, day, lines)
-        save("gtfs_rides", planned)
         plan_ids = {ride["id"] for ride in planned if ride.get("id") is not None}
+        if config.BATCH_STOP_MAX_LINES <= 0:
+            # Preserved stop facts reference the previous plan. Reject a change of
+            # scope before touching raw inputs or lake partitions.
+            parents = database["gtfs_ride_stops"].distinct(
+                "gtfs_ride_id", {"service_date": day.isoformat()}
+            )
+            if not plan_ids.issuperset(parents):
+                raise RuntimeError(
+                    f"Plan for {day} drops rides with preserved stops. "
+                    "Rerun with stop extraction enabled."
+                )
+        save("gtfs_rides", planned)
         actual = siri_rides_of_plan(openbus.fetch_actual_rides(session, day, lines), plan_ids)
         save("siri_rides", actual)
         save("gtfs_routes", openbus.fetch_routes(session, day, lines))
 
-        # Each ride has about 30 stops, so limit stop queries to the busiest lines.
+        # Stop rerun policy (kept in sync with spark_jobs/batch_etl.py):
+        #   - BATCH_STOP_MAX_LINES <= 0: stops disabled -> preserve existing Mongo stop docs.
+        #   - BATCH_STOP_MAX_LINES > 0:  stops enabled  -> replace_day clears or replaces stops.
         if config.BATCH_STOP_MAX_LINES <= 0:
+            log.info(
+                "Stop extraction disabled (BATCH_STOP_MAX_LINES=%d); preserving existing "
+                "stop docs in MongoDB for %s",
+                config.BATCH_STOP_MAX_LINES,
+                day,
+            )
             return
         stop_lines = set(lines[: config.BATCH_STOP_MAX_LINES])
         gtfs_ids, siri_ids = _collect_stop_ride_ids(planned, actual, stop_lines)

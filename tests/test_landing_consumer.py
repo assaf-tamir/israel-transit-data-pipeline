@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -46,6 +47,39 @@ def test_replaying_the_same_batch_overwrites_instead_of_duplicating(tmp_path):
     files = list(tmp_path.rglob("*.ndjson"))
     assert len(files) == 1
     assert files[0].read_bytes() == b"{}\n{}\n"
+
+
+def test_replay_across_hour_boundary_and_batch_sizes_dedups_by_event_id(tmp_path):
+    records = [
+        (0, 10, b'{"event_id":"e10","velocity_kmh":10.0}'),
+        (0, 11, b'{"event_id":"e11","velocity_kmh":40.0}'),
+        (0, 12, b'{"event_id":"e12","velocity_kmh":null}'),
+    ]
+    next_hour = WRITTEN_AT + timedelta(minutes=2)  # 10:01 UTC
+
+    first_files = write_batch(tmp_path, WRITTEN_AT, {"transit.buses": records})
+    replay_batch_a = write_batch(tmp_path, next_hour, {"transit.buses": records[:2]})
+    replay_batch_b = write_batch(tmp_path, next_hour, {"transit.buses": records[2:]})
+
+    all_files = sorted(tmp_path.rglob("*.ndjson"))
+    assert len(all_files) == 3
+    assert set(all_files) == set(first_files + replay_batch_a + replay_batch_b)
+    assert first_files[0].read_bytes() == b"\n".join(r[2] for r in records) + b"\n"
+    assert replay_batch_a[0].read_bytes() == b"\n".join(r[2] for r in records[:2]) + b"\n"
+    assert replay_batch_b[0].read_bytes() == records[2][2] + b"\n"
+
+    # At-least-once landing files contain overlapping offsets across hours/batch sizes,
+    # so downstream consumers deduplicate by event_id to recover identical unique records.
+    raw_lines = [
+        line for path in all_files for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(raw_lines) == 6
+    deduped = {json.loads(line)["event_id"]: json.loads(line) for line in raw_lines}
+    assert deduped == {
+        "e10": {"event_id": "e10", "velocity_kmh": 10.0},
+        "e11": {"event_id": "e11", "velocity_kmh": 40.0},
+        "e12": {"event_id": "e12", "velocity_kmh": None},
+    }
 
 
 def test_failed_write_leaves_neither_file_nor_tmp(tmp_path, monkeypatch):

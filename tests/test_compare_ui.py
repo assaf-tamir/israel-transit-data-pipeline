@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -77,7 +77,7 @@ def _stub_base_dashboard_data(monkeypatch, *, include_trends_comparison: bool = 
         calls["hourly"] += 1
         return []
 
-    def fake_stop_delays(_day, _operator=None, _limit=300):
+    def fake_stop_delays(_day, _operator=None, _limit=None):
         calls["stop_delays"] += 1
         return []
 
@@ -525,3 +525,203 @@ def test_warehouse_interactive_search_submit_and_operator_invalidation(monkeypat
     assert not at.exception
     assert "route_compare_request" not in at.session_state
     assert "route_compare_candidates" not in at.session_state
+
+
+def _make_301_stop_delay_rows() -> list[dict]:
+    """Build 300 delayed rows on line 143 plus 1 heavily-weighted on-time row on line 999."""
+    rows = [
+        {
+            "operator_name": "סופרבוס",
+            "line_number": "143",
+            "route_name": "Route 143",
+            "stop_code": 10000 + i,
+            "stop_name": f"Delayed Stop {i}",
+            "city": "תל אביב",
+            "lat": 32.08 + i * 0.0001,
+            "lon": 34.78,
+            "planned_stops": 12,
+            "observed_stops": 10,
+            "valid_delay_stops": 10,
+            "avg_delay_min": 20.0,
+            "p90_delay_min": 30.0,
+            "on_time_pct": 10.0,
+            "late_5m_pct": 90.0,
+        }
+        for i in range(300)
+    ]
+    rows.append(
+        {
+            "operator_name": "סופרבוס",
+            "line_number": "999",
+            "route_name": "Route 999",
+            "stop_code": 99999,
+            "stop_name": "On-Time Terminal",
+            "city": "תל אביב",
+            "lat": 32.10,
+            "lon": 34.80,
+            "planned_stops": 3000,
+            "observed_stops": 3000,
+            "valid_delay_stops": 3000,
+            "avg_delay_min": 0.0,
+            "p90_delay_min": 2.0,
+            "on_time_pct": 100.0,
+            "late_5m_pct": 0.0,
+        }
+    )
+    return rows
+
+
+def test_stop_delays_301_rows_unbiased_summary_and_top_n_invariance(monkeypatch):
+    _stub_base_dashboard_data(monkeypatch, include_trends_comparison=False)
+    received_limits: list[int | None] = []
+    rows_301 = _make_301_stop_delay_rows()
+
+    def fake_stop_delays(_day, _operator=None, limit=None):
+        received_limits.append(limit)
+        return rows_301 if limit is None else rows_301[:limit]
+
+    monkeypatch.setattr(data, "fetch_stop_delays", fake_stop_delays)
+
+    at = AppTest.from_file(APP_PATH, default_timeout=15)
+    at.run()
+    assert not at.exception
+    assert received_limits == [None]
+
+    # Line 999 (entirely in row 301) must remain selectable.
+    line_select = at.selectbox(key="stop_delays_line_filter")
+    assert "999" in line_select.options
+    assert "143" in line_select.options
+
+    def _stop_metrics(app: AppTest) -> dict[str, str]:
+        return {m.label: str(m.value) for m in app.metric}
+
+    metrics_default = _stop_metrics(at)
+    assert metrics_default["תחנות מנותחות (קו × תחנה)"] == "301"
+    assert metrics_default["איחור הגעה ממוצע"] == "\u200e10.0\u200e דק'"
+    assert metrics_default["ממוצע משוקלל של P90 בתחנות"] == "\u200e16.0\u200e דק'"
+    assert metrics_default["עמידה בזמנים (עד 5 דק')"] == "55.0%"
+
+    # Changing top_n in the sidebar must leave all stop summary metrics unchanged.
+    top_n_slider = next(sl for sl in at.sidebar.slider if "מספר קווים" in sl.label)
+    top_n_slider.set_value(5).run()
+    assert not at.exception
+    metrics_top5 = _stop_metrics(at)
+    for label in (
+        "תחנות מנותחות (קו × תחנה)",
+        "איחור הגעה ממוצע",
+        "ממוצע משוקלל של P90 בתחנות",
+        "עמידה בזמנים (עד 5 דק')",
+    ):
+        assert metrics_top5[label] == metrics_default[label]
+
+    # Selecting line 999 isolates row 301 with its exact on-time metrics.
+    at.selectbox(key="stop_delays_line_filter").select("999").run()
+    assert not at.exception
+    metrics_999 = _stop_metrics(at)
+    assert metrics_999["תחנות מנותחות (קו × תחנה)"] == "1"
+    assert metrics_999["איחור הגעה ממוצע"] == "\u200e0.0\u200e דק'"
+    assert metrics_999["ממוצע משוקלל של P90 בתחנות"] == "\u200e2.0\u200e דק'"
+    assert metrics_999["עמידה בזמנים (עד 5 דק')"] == "100.0%"
+
+
+def test_stop_delays_zero_valid_observations_renders_dashes(monkeypatch):
+    _forbid_all_db_access(monkeypatch)
+    zero_obs_rows = [
+        {
+            "operator_name": "דן",
+            "line_number": "63",
+            "route_name": "Route 63",
+            "stop_code": 21001,
+            "stop_name": "Empty Obs Stop",
+            "city": "תל אביב",
+            "lat": 32.08,
+            "lon": 34.78,
+            "planned_stops": 10,
+            "observed_stops": 0,
+            "valid_delay_stops": 0,
+            "avg_delay_min": None,
+            "p90_delay_min": None,
+            "on_time_pct": None,
+            "late_5m_pct": None,
+        }
+    ]
+    monkeypatch.setattr(data, "fetch_stop_delays", lambda *_a, **_kw: zero_obs_rows)
+
+    at = AppTest.from_file(APP_PATH, default_timeout=15)
+    at.query_params["focus"] = "1"
+    at.query_params["view"] = "stops"
+    at.query_params["date"] = "2026-12-20"
+    at.run()
+
+    assert not at.exception
+    metrics = {m.label: str(m.value) for m in at.metric}
+    assert metrics["תחנות מנותחות (קו × תחנה)"] == "1"
+    assert metrics["איחור הגעה ממוצע"] == "—"
+    assert metrics["ממוצע משוקלל של P90 בתחנות"] == "—"
+    assert metrics["עמידה בזמנים (עד 5 דק')"] == "—"
+
+
+def test_compare_recommendation_plain_language_and_sample_size(monkeypatch):
+    _forbid_all_db_access(monkeypatch)
+    monkeypatch.setenv("COMPARE_DEMO_ENABLED", "true")
+
+    at = AppTest.from_file(APP_PATH, default_timeout=15)
+    at.query_params["focus"] = "1"
+    at.query_params["view"] = "compare"
+    at.query_params["fixture"] = "complete"
+    at.run()
+
+    assert not at.exception
+    assert len(at.success) == 1
+    banner = str(at.success[0].value)
+    assert "חצי מהנסיעות עד" in banner
+    assert "ו־9 מכל 10 עד" in banner
+    assert "P90" not in banner
+    assert "P50" not in banner
+
+    # Effective date range and sample size appear alongside the recommendation.
+    all_text = _all_rendered_text(at)
+    assert "2026-11-03" in all_text and "2026-12-01" in all_text
+    assert "5 ימים משותפים" in all_text
+    assert "90 מקטעים מדודים" in all_text
+
+    # Evidence table still retains statistical P50 / P90 columns.
+    results_df = at.table[0].value
+    assert "חציון P50 (דק׳)" in results_df.columns
+    assert "אחוזון 90 (דק׳)" in results_df.columns
+
+
+def test_unmatched_wording_and_live_map_recent_sample_age(monkeypatch):
+    _stub_base_dashboard_data(monkeypatch, include_trends_comparison=True)
+    recent_ts = (datetime.now(timezone.utc) - timedelta(minutes=7)).isoformat()
+
+    monkeypatch.setattr(
+        data,
+        "fetch_live_buses",
+        lambda **_kw: [
+            {
+                "vehicle_id": "v1",
+                "operator_name": "דן",
+                "line_number": "63",
+                "route_name": "תל אביב",
+                "velocity_kmh": 30,
+                "traffic_status": "FLOWING",
+                "timestamp": recent_ts,
+                "lat": 32.08,
+                "lon": 34.78,
+                "color": [34, 197, 94, 200],
+            }
+        ],
+    )
+
+    at = AppTest.from_file(APP_PATH, default_timeout=15)
+    at.run()
+    assert not at.exception
+
+    text = _all_rendered_text(at)
+    assert "נסיעות ללא תיעוד ביצוע" in text
+    assert "אחוז אי-ביצוע" not in text
+    assert "מדגם אחרון" in text
+    assert "גיל הדיווח החדש ביותר" in text
+    metrics = {m.label: str(m.value) for m in at.metric}
+    assert "דק'" in metrics["גיל הדיווח החדש ביותר"]

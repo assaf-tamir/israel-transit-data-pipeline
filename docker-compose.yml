@@ -7,6 +7,9 @@ x-pipeline: &pipeline
     KAFKA_BOOTSTRAP: kafka:29092
     ES_URL: http://elasticsearch:9200
     KIBANA_URL: http://kibana:5601
+    TRANSIT_TOPIC: ${TRANSIT_TOPIC:-transit.buses}
+    TRANSIT_INDEX: ${TRANSIT_INDEX:-transit-buses}
+    LINE_SPEED_INDEX: ${LINE_SPEED_INDEX:-transit-line-speed}
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
     LOG_TO_ES: "true"
   restart: unless-stopped
@@ -40,6 +43,7 @@ x-batch-env: &batch-env
   KAFKA_BOOTSTRAP: kafka:29092
   ES_URL: http://elasticsearch:9200
   LANDING_DIR: /opt/airflow/project/data/landing
+  TRANSIT_TOPIC: ${TRANSIT_TOPIC:-transit.buses}
   BATCH_MAX_LINES: ${BATCH_MAX_LINES:-60}
   BATCH_LINE_REFS: ${BATCH_LINE_REFS:-}
   BATCH_STOP_MAX_LINES: ${BATCH_STOP_MAX_LINES:-10}
@@ -76,7 +80,7 @@ services:
     container_name: transit-kafka
     hostname: kafka
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -104,7 +108,7 @@ services:
     image: provectuslabs/kafka-ui:v0.7.2
     container_name: transit-kafka-ui
     ports:
-      - "${KAFKA_UI_PORT:-8080}:8080"
+      - "127.0.0.1:${KAFKA_UI_PORT:-8080}:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -118,7 +122,7 @@ services:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.17.4
     container_name: transit-elasticsearch
     ports:
-      - "9200:9200"
+      - "127.0.0.1:9200:9200"
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
@@ -137,7 +141,7 @@ services:
     image: docker.elastic.co/kibana/kibana:8.17.4
     container_name: transit-kibana
     ports:
-      - "5601:5601"
+      - "127.0.0.1:5601:5601"
     depends_on:
       elasticsearch:
         condition: service_healthy
@@ -221,7 +225,7 @@ services:
     container_name: transit-dashboard
     profiles: ["batch", "dashboard"]
     ports:
-      - "${DASHBOARD_PORT:-8501}:8501"
+      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
     environment:
       DWH_HOST: postgres
       DWH_PORT: "5432"
@@ -229,6 +233,7 @@ services:
       DWH_ANALYST_USER: analyst_ro
       DWH_ANALYST_PASSWORD: ${DWH_ANALYST_PASSWORD:-analyst_dev_password}
       ES_URL: http://elasticsearch:9200
+      TRANSIT_TOPIC: ${TRANSIT_TOPIC:-transit.buses}
       TRANSIT_INDEX: ${TRANSIT_INDEX:-transit-buses}
       LINE_SPEED_INDEX: ${LINE_SPEED_INDEX:-transit-line-speed}
       COMPARE_HISTORY_DAYS: ${COMPARE_HISTORY_DAYS:-84}
@@ -295,7 +300,7 @@ services:
       DWH_ETL_PASSWORD: ${DWH_ETL_PASSWORD:-etl_dev_password}
       DWH_ANALYST_PASSWORD: ${DWH_ANALYST_PASSWORD:-analyst_dev_password}
     ports:
-      - "${POSTGRES_PORT:-5434}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5434}:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
       - ./docker/postgres:/docker-entrypoint-initdb.d:ro
@@ -318,7 +323,7 @@ services:
       MONGO_ETL_PASSWORD: ${MONGO_ETL_PASSWORD:-etl_dev_password}
       MONGO_ANALYST_PASSWORD: ${MONGO_ANALYST_PASSWORD:-analyst_dev_password}
     ports:
-      - "${MONGO_PORT:-27018}:27017"
+      - "127.0.0.1:${MONGO_PORT:-27018}:27017"
     volumes:
       - mongo-data:/data/db
       - ./docker/mongo/init-users.js:/docker-entrypoint-initdb.d/init-users.js:ro
@@ -340,8 +345,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     ports:
-      - "${MINIO_API_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio-data:/data
     healthcheck:
@@ -376,7 +381,7 @@ services:
     profiles: ["batch", "spark"]
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
     ports:
-      - "${SPARK_UI_PORT:-8082}:8080"
+      - "127.0.0.1:${SPARK_UI_PORT:-8082}:8080"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8080 > /dev/null"]
       interval: 10s
@@ -410,8 +415,12 @@ services:
     environment:
       SPARK_MASTER: spark://spark-master:7077
       SPARK_DRIVER_HOST: spark-streaming
+      CHECKPOINT_DIR: /opt/spark/checkpoints/line_speed_v2/${TRANSIT_TOPIC:-transit.buses}
       KAFKA_BOOTSTRAP: kafka:29092
       ES_URL: http://elasticsearch:9200
+      TRANSIT_TOPIC: ${TRANSIT_TOPIC:-transit.buses}
+      TRANSIT_INDEX: ${TRANSIT_INDEX:-transit-buses}
+      LINE_SPEED_INDEX: ${LINE_SPEED_INDEX:-transit-line-speed}
       PYTHONPATH: /opt/project
     volumes:
       - ./spark_jobs:/opt/project/spark_jobs:ro
@@ -447,7 +456,7 @@ services:
     container_name: transit-airflow-webserver
     command: ["airflow", "webserver"]
     ports:
-      - "${AIRFLOW_PORT:-8088}:8080"
+      - "127.0.0.1:${AIRFLOW_PORT:-8088}:8080"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8080/health > /dev/null"]
       interval: 15s

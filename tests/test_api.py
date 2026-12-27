@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import warnings
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -13,9 +14,8 @@ import pytest
 
 from dashboard import comparison, comparison_examples, data
 
-_HAS_FASTAPI = (
-    importlib.util.find_spec("fastapi") is not None
-    and importlib.util.find_spec("httpx") is not None
+_HAS_FASTAPI = importlib.util.find_spec("fastapi") is not None and (
+    importlib.util.find_spec("httpx2") is not None or importlib.util.find_spec("httpx") is not None
 )
 _SKIP_FASTAPI = pytest.mark.skipif(
     not _HAS_FASTAPI,
@@ -23,7 +23,14 @@ _SKIP_FASTAPI = pytest.mark.skipif(
 )
 
 if _HAS_FASTAPI:
-    from fastapi.testclient import TestClient
+    with warnings.catch_warnings():
+        # Starlette warns on import when the locked environment installs `httpx` instead of `httpx2`.
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Using `httpx` with `starlette\.testclient` is deprecated.*",
+            category=Warning,
+        )
+        from fastapi.testclient import TestClient
 
     from api.main import create_app
 
@@ -127,7 +134,8 @@ def test_response_schemas_cover_all_engine_output_keys():
 def client():
     if not _HAS_FASTAPI:
         pytest.skip("fastapi and httpx are required")
-    return TestClient(create_app())
+    with TestClient(create_app()) as test_client:
+        yield test_client
 
 
 @contextmanager
@@ -202,13 +210,13 @@ def test_openapi_schema_validates_all_routes(client):
 @_SKIP_FASTAPI
 def test_cors_disabled_by_default_and_enabled_when_configured(monkeypatch):
     monkeypatch.delenv("API_CORS_ORIGINS", raising=False)
-    default_client = TestClient(create_app())
-    r_no_cors = default_client.get("/healthz", headers={"Origin": "http://localhost:8081"})
+    with TestClient(create_app()) as default_client:
+        r_no_cors = default_client.get("/healthz", headers={"Origin": "http://localhost:8081"})
     assert "access-control-allow-origin" not in r_no_cors.headers
 
     monkeypatch.setenv("API_CORS_ORIGINS", "http://localhost:8081,https://example.org")
-    cors_client = TestClient(create_app())
-    r_cors = cors_client.get("/healthz", headers={"Origin": "http://localhost:8081"})
+    with TestClient(create_app()) as cors_client:
+        r_cors = cors_client.get("/healthz", headers={"Origin": "http://localhost:8081"})
     assert r_cors.headers.get("access-control-allow-origin") == "http://localhost:8081"
 
 

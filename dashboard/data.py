@@ -199,7 +199,7 @@ def fetch_hourly_breakdown(service_date: date, operator_name: str | None = None)
 
 
 def fetch_stop_delays(
-    service_date: date, operator_name: str | None = None, limit: int = 300
+    service_date: date, operator_name: str | None = None, limit: int | None = None
 ) -> list[dict]:
     """Return stop-level arrival delay aggregates from `dwh.v_stop_delays`."""
     sql = """
@@ -210,9 +210,12 @@ def fetch_stop_delays(
         WHERE full_date = %s
           AND (%s IS NULL OR operator_name = %s)
         ORDER BY avg_delay_min DESC NULLS LAST, valid_delay_stops DESC
-        LIMIT %s
     """
-    return query_rows(sql, (service_date, operator_name, operator_name, limit))
+    params: list = [service_date, operator_name, operator_name]
+    if limit is not None:
+        sql += "        LIMIT %s\n"
+        params.append(limit)
+    return query_rows(sql, tuple(params))
 
 
 def fetch_daily_trends(operator_name: str | None = None) -> list[dict]:
@@ -690,6 +693,42 @@ def line_location_url(location) -> str | None:
     return f"https://www.google.com/maps/search/?api=1&query={lat:.5f},{lon:.5f}"
 
 
+def newest_bus_report_age_min(
+    rows: list[dict], now: datetime | None = None
+) -> tuple[datetime | None, float | None]:
+    """Return `(newest_timestamp_utc, age_minutes)` across bus GPS rows, or `(None, None)`."""
+    newest: datetime | None = None
+    for row in rows:
+        raw = row.get("timestamp")
+        if not raw:
+            continue
+        if isinstance(raw, datetime):
+            ts = raw
+        else:
+            text = str(raw).strip()
+            if not text:
+                continue
+            try:
+                ts = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+        ts = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+        if newest is None or ts > newest:
+            newest = ts
+
+    if newest is None:
+        return None, None
+
+    ref_now = now or datetime.now(timezone.utc)
+    ref_now = (
+        ref_now.replace(tzinfo=timezone.utc)
+        if ref_now.tzinfo is None
+        else ref_now.astimezone(timezone.utc)
+    )
+    age_min = max(0.0, round((ref_now - newest).total_seconds() / 60.0, 1))
+    return newest, age_min
+
+
 def deduplicate_latest_buses(hits: list[dict]) -> list[dict]:
     """Keep the newest valid GPS point per `vehicle_id` and flatten coordinates for PyDeck."""
     seen: set[str] = set()
@@ -706,14 +745,16 @@ def deduplicate_latest_buses(hits: list[dict]) -> list[dict]:
                 continue
             seen.add(vehicle_id)
 
-        status = doc.get("traffic_status") or "UNKNOWN"
+        speed = doc.get("velocity_kmh")
+        status = (doc.get("traffic_status") or "UNKNOWN") if speed is not None else "UNKNOWN"
         cleaned.append(
             {
                 "vehicle_id": vehicle_id,
                 "operator_name": doc.get("operator_name") or "Unknown",
                 "line_number": str(doc.get("line_number") or ""),
                 "route_name": doc.get("route_name") or "",
-                "velocity_kmh": doc.get("velocity_kmh") or 0,
+                "velocity_kmh": speed,
+                "speed_label": "לא דווחה" if speed is None else f'{speed:g} קמ"ש',
                 "traffic_status": status,
                 "timestamp": doc.get("timestamp") or "",
                 "lat": float(lat),

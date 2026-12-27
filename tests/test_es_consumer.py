@@ -115,6 +115,31 @@ def test_flush_retries_only_items_rejected_with_429():
     assert session.sent == [["a", "b", "c"], ["b"]]
 
 
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_flush_retries_transient_per_item_5xx_while_400_goes_straight_to_dlq(status):
+    session = FakeSession([items(201, status, 400), items(201)])
+    dead = []
+
+    stored = flush(session, [doc("a"), doc("b"), doc("c")], lambda *args: dead.append(args))
+
+    assert stored["transit.buses"] == 2
+    assert session.sent == [["a", "b", "c"], ["b"]]
+    assert len(dead) == 1
+    assert json.loads(dead[0][1]) == {"vehicle_id": "c"}
+    assert "mapper_parsing_exception" in dead[0][2]
+
+
+def test_flush_raises_after_exhausting_per_item_503_retries_without_dlq():
+    session = FakeSession([items(503)] * es_consumer.BULK_ATTEMPTS)
+    dead = []
+
+    with pytest.raises(RuntimeError, match="still rejected"):
+        flush(session, [doc("a")], lambda *args: dead.append(args))
+
+    assert len(session.sent) == es_consumer.BULK_ATTEMPTS
+    assert dead == []
+
+
 def test_flush_retries_whole_request_on_5xx():
     session = FakeSession([FakeResponse(503), items(201)])
     assert flush(session, [doc("a")], lambda *args: None)["transit.buses"] == 1

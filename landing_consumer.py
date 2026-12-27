@@ -9,8 +9,12 @@ How this consumer works step by step:
   4. Write each file atomically (`*.tmp` + `fsync` + `os.replace`) and only then commit Kafka
      offsets (at-least-once delivery).
 
-Because filenames encode the Kafka partition and offset range, replaying a batch after a crash
-overwrites the exact same file instead of creating duplicate files.
+Delivery & replay contract (at-least-once):
+  Landing paths include both the processing UTC date/hour and the batch's Kafka partition and
+  offset range. Replaying the exact same batch within the same UTC hour overwrites the same file,
+  but replaying across a UTC hour boundary or with different batch sizes writes a distinct file
+  containing overlapping offsets. Landing files are therefore at-least-once raw archives;
+  downstream consumers and batch ETL jobs must deduplicate records by `event_id`.
 """
 
 from __future__ import annotations
@@ -39,7 +43,7 @@ def landing_path(
     first_offset: int,
     last_offset: int,
 ) -> Path:
-    """Build a deterministic path so the same Kafka offset range always maps to one filename."""
+    """Build a deterministic path from UTC processing time and the batch's Kafka offset range."""
     utc_time = written_at.astimezone(timezone.utc)
     filename = f"part-p{partition}-o{first_offset:012d}-o{last_offset:012d}.ndjson"
     return base / f"topic={topic}" / f"dt={utc_time:%Y-%m-%d}" / f"hour={utc_time:%H}" / filename

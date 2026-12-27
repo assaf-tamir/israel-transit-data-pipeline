@@ -29,7 +29,8 @@ from common.infra import make_consumer, make_producer, poll_batches, setup_loggi
 log = logging.getLogger("es_consumer")
 
 BULK_ATTEMPTS = 5
-RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+TRANSIENT_ITEM_STATUSES = {429, 500, 502, 503, 504}
+RETRYABLE_STATUS = TRANSIENT_ITEM_STATUSES
 
 
 @dataclass
@@ -108,8 +109,9 @@ def _post_bulk(session: requests.Session, docs: list[Doc]) -> dict:
 def flush(session: requests.Session, docs: list[Doc], dead_letter) -> Counter:
     """Index `docs` into Elasticsearch and return counts stored per Kafka topic.
 
-    Per-item 429s are retried with backoff; permanent errors (e.g. 400 mapping conflicts) go to
-    DLQ; persistent ES outages raise RuntimeError so Kafka offsets are not committed.
+    Per-item transient errors (429/5xx) are retried with backoff; permanent errors (e.g. 400
+    mapping conflicts) go straight to DLQ; persistent ES outages raise RuntimeError so Kafka
+    offsets are not committed.
     """
     pending = docs
     stored: Counter = Counter()
@@ -123,7 +125,7 @@ def flush(session: requests.Session, docs: list[Doc], dead_letter) -> Counter:
             error = outcome.get("error")
             if error is None:
                 stored[doc.topic] += 1
-            elif outcome.get("status") == 429:
+            elif outcome.get("status") in TRANSIENT_ITEM_STATUSES:
                 retry_docs.append(doc)
             else:
                 dead_letter(doc.topic, json.dumps(doc.payload).encode("utf-8"), json.dumps(error))
@@ -132,10 +134,16 @@ def flush(session: requests.Session, docs: list[Doc], dead_letter) -> Counter:
             return stored
 
         pending = retry_docs
-        log.warning(
-            "%d docs rejected with 429, retry %d/%d", len(retry_docs), attempt, BULK_ATTEMPTS
-        )
-        time.sleep(2 ** (attempt - 1))
+        if attempt < BULK_ATTEMPTS:
+            delay = 2 ** (attempt - 1)
+            log.warning(
+                "%d docs rejected with transient status, retry %d/%d in %ss",
+                len(retry_docs),
+                attempt,
+                BULK_ATTEMPTS,
+                delay,
+            )
+            time.sleep(delay)
 
     raise RuntimeError(f"{len(pending)} docs still rejected after {BULK_ATTEMPTS} attempts")
 
@@ -146,6 +154,12 @@ class DeadLetterWriter:
     def __init__(self) -> None:
         self._producer = make_producer()
         self.count = 0
+        self._errors: list[str] = []
+
+    def _on_delivery(self, error, _message) -> None:
+        if error is not None:
+            self._errors.append(str(error))
+            log.error("DLQ delivery failed: %s", error)
 
     def __call__(self, topic: str, value: bytes, reason: str) -> None:
         self.count += 1
@@ -157,10 +171,18 @@ class DeadLetterWriter:
             "raw_value": value.decode("utf-8", errors="replace"),
         }
         payload = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
-        self._producer.produce(config.DLQ_TOPIC, value=payload)
+        self._producer.produce(config.DLQ_TOPIC, value=payload, on_delivery=self._on_delivery)
 
     def flush(self) -> None:
-        self._producer.flush(10)
+        pending = self._producer.flush(10)
+        errors = self._errors
+        self._errors = []
+        if pending > 0 or errors:
+            details = "; ".join(errors[:3])
+            suffix = f" ({details})" if details else ""
+            raise RuntimeError(
+                f"DLQ flush incomplete: {pending} pending, {len(errors)} failed{suffix}"
+            )
 
 
 def run_consumer() -> None:

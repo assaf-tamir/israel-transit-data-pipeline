@@ -19,7 +19,8 @@ from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
 LOCAL_TZ = "Asia/Jerusalem"
-STOPPED = "STOPPED"
+UNKNOWN = "UNKNOWN"
+DEFAULT_WATERMARK = "20 minutes"
 
 # SIRI sometimes keeps a journey "open" for hours after the bus finished (seen in real data:
 # 600-1400 min for a 50 min ride). A duration above max(3 x planned, planned + 120 min) is
@@ -245,6 +246,12 @@ def fact_ride(rides: DataFrame) -> DataFrame:
     )
 
 
+def _speed_metrics():
+    """Use the same measured speeds for both the mean and stopped share."""
+    speed = F.when(F.coalesce(F.col("traffic_status"), F.lit("")) != UNKNOWN, F.col("velocity_kmh"))
+    return speed, (speed == 0).cast("double")
+
+
 def agg_line_daily(rides: DataFrame, pings: DataFrame) -> DataFrame:
     """Aggregate daily KPIs per line: missed-ride rates from rides + speed metrics from GPS."""
     ride_kpis = rides.groupBy("service_date", "line_ref", "operator_ref").agg(
@@ -252,15 +259,14 @@ def agg_line_daily(rides: DataFrame, pings: DataFrame) -> DataFrame:
         F.sum(F.col("is_executed").cast("int")).cast("int").alias("executed_rides"),
         F.round(F.avg("duration_delta_min"), 1).alias("avg_duration_delta_min"),
     )
+    speed, stopped_flag = _speed_metrics()
     gps_kpis = (
         pings.where("line_ref IS NOT NULL")
         .groupBy("service_date", "line_ref")
         .agg(
             F.count("*").cast("int").alias("gps_pings"),
-            F.round(F.avg("velocity_kmh"), 1).alias("avg_speed_kmh"),
-            F.round(100.0 * F.avg((F.col("traffic_status") == STOPPED).cast("int")), 2).alias(
-                "stopped_pct"
-            ),
+            F.round(F.avg(speed), 1).alias("avg_speed_kmh"),
+            F.round(100.0 * F.avg(stopped_flag), 2).alias("stopped_pct"),
         )
     )
     return ride_kpis.join(gps_kpis, ["service_date", "line_ref"], "left").select(
@@ -470,25 +476,41 @@ def parse_bus_events(kafka_df: DataFrame) -> DataFrame:
         kafka_df.select(F.from_json(F.col("value").cast("string"), BUS_EVENT_SCHEMA).alias("event"))
         .select("event.*")
         .withColumn("ts", F.to_timestamp("timestamp"))
-        .where(F.col("ts").isNotNull() & F.col("line_ref").isNotNull())
+        .where(
+            F.col("event_id").isNotNull()
+            & (F.trim(F.col("event_id")) != "")
+            & F.col("ts").isNotNull()
+            & F.col("line_ref").isNotNull()
+        )
     )
 
 
-def line_speed_windows(events: DataFrame, window: str = "5 minutes") -> DataFrame:
-    """Aggregate GPS pings per bus line and tumbling event-time window.
+def line_speed_windows(
+    events: DataFrame, window: str = "5 minutes", watermark: str = DEFAULT_WATERMARK
+) -> DataFrame:
+    """Deduplicate GPS pings by `event_id` and aggregate per bus line and tumbling window.
 
-    Produces ping count, average speed, percentage of stopped pings, and mean lat/lon
-    for live map placement. Note: the window struct column is named `w` for downstream
-    streaming consumers.
+    Deduplication uses `dropDuplicatesWithinWatermark` on streaming DataFrames (keeping the
+    first report seen per `event_id` within the lateness window) and `dropDuplicates` on batch
+    DataFrames. Grouping uses only the stable `(w, line_ref)` key so route metadata updates
+    cannot produce competing documents for the same Elasticsearch window ID.
     """
-    return events.groupBy(
-        F.window("ts", window).alias("w"), "line_ref", "line_number", "operator_name"
-    ).agg(
+    if events.isStreaming:
+        if "spark.watermarkDelayMs" not in events.schema["ts"].metadata:
+            events = events.withWatermark("ts", watermark)
+        deduped = events.dropDuplicatesWithinWatermark(["event_id"])
+    else:
+        deduped = events.dropDuplicates(["event_id"])
+
+    speed, stopped_flag = _speed_metrics()
+    label_order = F.struct("ts", "event_id")
+
+    return deduped.groupBy(F.window("ts", window).alias("w"), "line_ref").agg(
+        F.max_by("line_number", label_order).alias("line_number"),
+        F.max_by("operator_name", label_order).alias("operator_name"),
         F.count("*").alias("pings"),
-        F.round(F.avg("velocity_kmh"), 1).alias("avg_speed_kmh"),
-        F.round(100.0 * F.avg((F.col("traffic_status") == STOPPED).cast("int")), 1).alias(
-            "stopped_pct"
-        ),
+        F.round(F.avg(speed), 1).alias("avg_speed_kmh"),
+        F.round(100.0 * F.avg(stopped_flag), 1).alias("stopped_pct"),
         F.avg("location.lat").alias("lat"),
         F.avg("location.lon").alias("lon"),
     )

@@ -47,10 +47,12 @@ def to_raw_docs(rows: list[dict], id_field: str, day: date, source: str) -> list
     return docs
 
 
-def upsert_many(collection: Collection, docs: list[dict]) -> int:
+def upsert_many(collection: Collection, docs: list[dict], *, chunk_size: int = WRITE_BATCH) -> int:
     """Write documents in chunks using idempotent upserts keyed by `_id`."""
-    for start in range(0, len(docs), WRITE_BATCH):
-        batch = docs[start : start + WRITE_BATCH]
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    for start in range(0, len(docs), chunk_size):
+        batch = docs[start : start + chunk_size]
         operations = [ReplaceOne({"_id": doc["_id"]}, doc, upsert=True) for doc in batch]
         # ordered=False lets MongoDB apply independent upserts in parallel within the batch.
         collection.bulk_write(operations, ordered=False)
@@ -58,14 +60,39 @@ def upsert_many(collection: Collection, docs: list[dict]) -> int:
     return len(docs)
 
 
-def replace_day(collection: Collection, day: date, docs: list[dict]) -> int:
-    """Replaces all docs of one service date. Upserts alone would keep docs of a previous run
-    that are no longer in scope (e.g. rides of lines dropped from the analysed set), and
-    Spark reads the whole service date, so they would leak into the results."""
-    removed = collection.delete_many({"service_date": day.isoformat()}).deleted_count
-    if removed:
-        log.info("%s: removed %d docs of the previous run of %s", collection.name, removed, day)
-    return upsert_many(collection, docs)
+def replace_day(
+    collection: Collection,
+    day: date,
+    docs: list[dict],
+    *,
+    chunk_size: int = WRITE_BATCH,
+) -> int:
+    """Publish a complete day using MongoDB's atomic $out on a standalone server.
+
+    The single batch writer stages one date, then MongoDB builds a replacement with
+    the other dates and the existing indexes. An interrupted copy leaves the live
+    collection untouched. This trades temporary disk space for a safe cutover.
+    """
+    day_filter = {"service_date": day.isoformat()}
+    staging = collection.database[f"{collection.name}__staging"]
+    staging.delete_many(day_filter)
+    upsert_many(staging, docs, chunk_size=chunk_size)
+    staged_count = staging.count_documents(day_filter)
+    if staged_count != len(docs):
+        raise RuntimeError(
+            f"{collection.name}: staged {staged_count} docs for {day}, "
+            f"expected {len(docs)}; aborting live replacement"
+        )
+
+    collection.aggregate(
+        [
+            {"$match": {"service_date": {"$ne": day.isoformat()}}},
+            {"$unionWith": {"coll": staging.name, "pipeline": [{"$match": day_filter}]}},
+            {"$out": collection.name},
+        ]
+    )
+    staging.delete_many(day_filter)
+    return staged_count
 
 
 # ---------------------------------------------------------------- landing -> raw pings
@@ -91,7 +118,11 @@ def ping_doc(event: dict, day: date) -> dict | None:
     if not timestamp_str or not event_id:
         return None
     try:
-        local_day = datetime.fromisoformat(timestamp_str).astimezone(ISRAEL_TZ).date()
+        local_day = (
+            datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+            .astimezone(ISRAEL_TZ)
+            .date()
+        )
     except ValueError:
         return None
     if local_day != day:
