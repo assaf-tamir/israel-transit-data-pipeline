@@ -4,7 +4,7 @@ from datetime import date, datetime
 
 import pytest
 
-from batch import openbus, quality, raw_zone
+from batch import cli, openbus, quality, raw_zone
 from batch.openbus import ISRAEL_TZ, chunked, paged, service_day_window
 
 DAY = date(2026, 12, 15)
@@ -107,6 +107,31 @@ def test_actual_ride_stops_query_batches_siri_ids(monkeypatch):
     openbus.fetch_actual_ride_stops(session, DAY, [9, 3, 6])
     assert all(url.endswith("/siri_ride_stops/list") for url, _ in session.calls)
     assert [p["siri_ride_ids"] for _, p in session.calls] == ["3,6", "9"]
+
+
+def test_routes_use_larger_line_batches_and_service_date(monkeypatch):
+    monkeypatch.setattr(openbus, "LINES_PER_REQUEST", 1)
+    session = FakeSession([])
+    openbus.fetch_routes(session, DAY, [5, 1, 3])
+    assert all(url.endswith("/gtfs_routes/list") for url, _ in session.calls)
+    params = [p for _, p in session.calls]
+    assert [p["line_refs"] for p in params] == ["1,3", "5"]
+    assert params[0]["date_from"] == params[0]["date_to"] == DAY.isoformat()
+
+
+def test_stop_rides_match_selected_lines_by_primary_or_fallback_id():
+    planned = [
+        {"id": 10, "gtfs_route__line_ref": 1},
+        {"id": 20, "gtfs_route__line_ref": 2},
+        {"gtfs_route__line_ref": 1},
+    ]
+    actual = [
+        {"id": 3, "gtfs_ride_id": 10},
+        {"id": 1, "gtfs_ride_id": 20, "route_gtfs_ride_id": 10},
+        {"id": 2, "gtfs_ride_id": 20},
+        {"gtfs_ride_id": 10},
+    ]
+    assert cli._collect_stop_ride_ids(planned, actual, {1}) == ([10], [1, 3])
 
 
 # ---------------------------------------------------------------- raw zone

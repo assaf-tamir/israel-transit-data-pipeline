@@ -1,6 +1,6 @@
 import pytest
 
-from poc_transit.bus_producer import build_bus_event, classify_speed
+from transit.bus_producer import build_bus_event, classify_speed
 
 PING = {
     "id": 9001,
@@ -46,7 +46,7 @@ def test_unknown_line_and_operator_fall_back():
     assert event is not None
     assert event["line_number"] == "777"
     assert event["route_name"] == "N/A"
-    assert event["operator_name"] == "Operator_99"
+    assert event["operator_name"] == "Operator 99"
     assert event["velocity_kmh"] == 0
     assert event["traffic_status"] == "STOPPED"
 
@@ -70,7 +70,7 @@ def test_gtfs_agency_name_wins_over_local_dictionary():
 
 
 def test_route_cache_keeps_newest_row_per_line(monkeypatch):
-    from poc_transit import bus_producer
+    from transit import bus_producer
 
     monkeypatch.setattr(bus_producer, "_ROUTE_CACHE", {})
     bus_producer.cache_latest_routes(

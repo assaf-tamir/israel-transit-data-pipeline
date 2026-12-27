@@ -100,46 +100,53 @@ def test_silver_rides_local_start_hour(rides):
     assert by_id[4].planned_start_hour == 0  # 22:30 UTC = 00:30 next day
 
 
+def _ping(event_id, time_utc, speed, status, line_ref=10, operator_id=5):
+    return (
+        event_id,
+        f"2026-12-15T{time_utc}+00:00",
+        "2026-12-15",
+        line_ref,
+        operator_id,
+        "v",
+        speed,
+        status,
+        32.0,
+        34.8,
+    )
+
+
+def _planned_stop(
+    stop_id,
+    ride_id,
+    time_utc,
+    seq=1,
+    code=1000,
+    name="Central Station",
+    city="Tel Aviv",
+    lat=32.055,
+    lon=34.780,
+):
+    return (
+        stop_id,
+        "2026-12-15",
+        ride_id,
+        seq,
+        f"2026-12-15T{time_utc}+00:00",
+        code,
+        name,
+        city,
+        lat,
+        lon,
+    )
+
+
 def test_agg_line_daily_ride_and_gps_kpis(spark, rides):
     pings = tf.silver_pings(
         spark.createDataFrame(
             [
-                (
-                    "p1",
-                    "2026-12-15T06:10:00+00:00",
-                    "2026-12-15",
-                    10,
-                    5,
-                    "v",
-                    20.0,
-                    "FLOWING",
-                    32.0,
-                    34.8,
-                ),
-                (
-                    "p2",
-                    "2026-12-15T06:11:00+00:00",
-                    "2026-12-15",
-                    10,
-                    5,
-                    "v",
-                    0.0,
-                    "STOPPED",
-                    32.0,
-                    34.8,
-                ),
-                (
-                    "p2",
-                    "2026-12-15T06:11:00+00:00",
-                    "2026-12-15",
-                    10,
-                    5,
-                    "v",
-                    0.0,
-                    "STOPPED",
-                    32.0,
-                    34.8,
-                ),
+                _ping("p1", "06:10:00", 20.0, "FLOWING"),
+                _ping("p2", "06:11:00", 0.0, "STOPPED"),
+                _ping("p2", "06:11:00", 0.0, "STOPPED"),
             ],
             PINGS_COLS,
         )
@@ -223,83 +230,19 @@ def ride_stops(spark, rides):
     planned_stops = spark.createDataFrame(
         [
             # ride 1 (siri 100): valid on-time observation (+3 min) with duplicate GPS
-            (
-                1001,
-                "2026-12-15",
-                1,
-                1,
-                "2026-12-15T06:00:00+00:00",
-                1000,
-                "Central Station",
-                "Tel Aviv",
-                32.055,
-                34.780,
-            ),
+            _planned_stop(1001, 1, "06:00:00"),
             # ride 2 (siri 102): valid late observation (+10 min)
-            (
-                1002,
-                "2026-12-15",
-                2,
-                1,
-                "2026-12-15T08:00:00+00:00",
-                1000,
-                "Central Station",
-                "Tel Aviv",
-                32.055,
-                34.780,
-            ),
+            _planned_stop(1002, 2, "08:00:00"),
             # ride 3 (siri 105): extreme delay (+150 min) -> flagged as delay_outlier
-            (
-                1003,
-                "2026-12-15",
-                3,
-                1,
-                "2026-12-15T10:00:00+00:00",
-                1000,
-                "Central Station",
-                "Tel Aviv",
-                32.055,
-                34.780,
-            ),
+            _planned_stop(1003, 3, "10:00:00"),
             # ride 5 (missed): not observed; null stop_name verifies dim_stop prefers non-null
-            (
-                1004,
-                "2026-12-15",
-                5,
-                1,
-                "2026-12-15T12:00:00+00:00",
-                1000,
-                None,
-                None,
-                32.055,
-                34.780,
-            ),
+            _planned_stop(1004, 5, "12:00:00", name=None, city=None),
             # ride 4 (siri 103, line 20): GPS point > 200m away -> ignored; null stop_name
-            (
-                1005,
-                "2026-12-15",
-                4,
-                2,
-                "2026-12-15T22:45:00+00:00",
-                2000,
-                None,
-                None,
-                32.100,
-                34.800,
+            _planned_stop(
+                1005, 4, "22:45:00", seq=2, code=2000, name=None, city=None, lat=32.100, lon=34.800
             ),
             # ride 999 (not in silver_rides): dropped by inner join
-            (
-                1006,
-                "2026-12-15",
-                999,
-                1,
-                "2026-12-15T06:00:00+00:00",
-                1000,
-                "Central Station",
-                "Tel Aviv",
-                32.055,
-                34.780,
-            ),
+            _planned_stop(1006, 999, "06:00:00"),
         ],
         PLANNED_STOPS_COLS,
     )

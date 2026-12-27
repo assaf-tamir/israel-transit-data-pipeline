@@ -1,11 +1,18 @@
-"""Batch steps called by the Airflow DAG (one subcommand = one task).
+"""Command-line entry point for the daily batch tasks triggered by Airflow.
 
-    python -m batch.cli load-pings --date 2026-12-15   # landing NDJSON -> Mongo raw pings
-    python -m batch.cli extract    --date 2026-12-15   # OpenBus plan/actual/routes -> Mongo
-    python -m batch.cli check      --date 2026-12-15   # data quality checks on the warehouse
+Each subcommand corresponds to one step in the Airflow DAG:
+    1. load-pings  Read raw GPS NDJSON landing files and upsert them into MongoDB.
+    2. extract     Find the busiest bus lines for that day and pull planned/actual
+                   rides, routes, and stop-level schedules from the OpenBus API.
+    3. check       Run data-quality SQL checks on the Postgres data warehouse.
 
-Without --date the previous Israel-local day is used. Every step is idempotent, so a task
-can be retried or a day re-run safely.
+Example usage:
+    python -m batch.cli load-pings --date 2026-12-15
+    python -m batch.cli extract    --date 2026-12-15
+    python -m batch.cli check      --date 2026-12-15
+
+If `--date` is omitted, yesterday in Israel local time is used. Every step is
+idempotent, so retrying a task or re-running a past day is always safe.
 """
 
 from __future__ import annotations
@@ -13,6 +20,7 @@ from __future__ import annotations
 import argparse
 import logging
 from collections import Counter
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -27,15 +35,13 @@ from common.http import http_session
 log = logging.getLogger("batch.cli")
 
 
-def default_day() -> date:
-    return datetime.now(openbus.ISRAEL_TZ).date() - timedelta(days=1)
-
-
 def raw_db() -> Database:
+    """Connect to the MongoDB raw-zone (Bronze) database."""
     return MongoClient(config.MONGO_URI)[config.MONGO_RAW_DB]
 
 
 def load_pings(day: date) -> None:
+    """Load one service day of streamed GPS pings from landing files into MongoDB."""
     files = raw_zone.landing_files(Path(config.LANDING_DIR), config.TRANSIT_TOPIC, day)
     stats: Counter[str] = Counter()
     docs = list(raw_zone.read_pings(files, day, stats))
@@ -43,9 +49,33 @@ def load_pings(day: date) -> None:
     log.info("Pings for %s from %d landing file(s): %s", day, len(files), dict(stats))
 
 
+def _collect_stop_ride_ids(
+    planned_rides: list[dict],
+    actual_rides: list[dict],
+    stop_lines: set[int],
+) -> tuple[list[int], list[int]]:
+    """Collect sorted GTFS and SIRI ride IDs that belong to the selected stop-analysis lines."""
+    gtfs_ride_ids = {
+        int(ride["id"])
+        for ride in planned_rides
+        if ride.get("id") is not None and ride.get("gtfs_route__line_ref") in stop_lines
+    }
+    siri_ride_ids = {
+        int(ride["id"])
+        for ride in actual_rides
+        if ride.get("id") is not None
+        and (
+            ride.get("gtfs_ride_id") in gtfs_ride_ids
+            or ride.get("route_gtfs_ride_id") in gtfs_ride_ids
+        )
+    }
+    return sorted(gtfs_ride_ids), sorted(siri_ride_ids)
+
+
 def extract(day: date) -> None:
-    db = raw_db()
-    lines = raw_zone.top_lines(db["vehicle_pings"], day, config.BATCH_MAX_LINES)
+    """Extract planned/actual rides, routes, and stop arrivals from OpenBus into MongoDB."""
+    database = raw_db()
+    lines = raw_zone.top_lines(database["vehicle_pings"], day, config.BATCH_MAX_LINES)
     if not lines:
         raise SystemExit(
             f"No GPS pings with line_ref for {day}: run load-pings first, or the stream "
@@ -53,82 +83,73 @@ def extract(day: date) -> None:
         )
     log.info("Analysing the %d busiest lines of %s", len(lines), day)
 
-    session = http_session(retries=3)
-    sources = [
-        ("gtfs_rides", openbus.fetch_planned_rides, "id"),
-        ("siri_rides", openbus.fetch_actual_rides, "id"),
-        ("gtfs_routes", openbus.fetch_routes, "id"),
-    ]
-    fetched: dict[str, list[dict[str, object]]] = {}
-    for collection, fetch, id_field in sources:
-        rows = fetch(session, day, lines)
-        fetched[collection] = rows
-        docs = raw_zone.to_raw_docs(rows, id_field, day, f"stride/{collection}")
-        raw_zone.upsert_many(db[collection], docs)
+    def save(collection: str, rows: list[dict]) -> None:
+        log.info("Fetched %d rows for %s on %s", len(rows), collection, day)
+        docs = raw_zone.to_raw_docs(rows, "id", day, f"stride/{collection}")
+        raw_zone.upsert_many(database[collection], docs)
 
-    if config.BATCH_STOP_MAX_LINES > 0:
+    with http_session() as session:
+        planned = openbus.fetch_planned_rides(session, day, lines)
+        save("gtfs_rides", planned)
+        actual = openbus.fetch_actual_rides(session, day, lines)
+        save("siri_rides", actual)
+        save("gtfs_routes", openbus.fetch_routes(session, day, lines))
+
+        # Each ride has about 30 stops, so limit stop queries to the busiest lines.
+        if config.BATCH_STOP_MAX_LINES <= 0:
+            return
         stop_lines = set(lines[: config.BATCH_STOP_MAX_LINES])
-        stop_gtfs_ids = sorted(
-            {
-                int(r["id"])
-                for r in fetched["gtfs_rides"]
-                if r.get("id") is not None and r.get("gtfs_route__line_ref") in stop_lines
-            }
-        )
-        stop_gtfs_set = set(stop_gtfs_ids)
-        stop_siri_ids = sorted(
-            {
-                int(r["id"])
-                for r in fetched["siri_rides"]
-                if r.get("id") is not None
-                and (
-                    r.get("gtfs_ride_id") in stop_gtfs_set
-                    or r.get("route_gtfs_ride_id") in stop_gtfs_set
-                )
-            }
-        )
+        gtfs_ids, siri_ids = _collect_stop_ride_ids(planned, actual, stop_lines)
         log.info(
-            "Extracting stop-level schedules for top %d lines (%d GTFS rides, %d SIRI rides)",
+            "Extracting stops for %d lines (%d GTFS rides, %d SIRI rides)",
             len(stop_lines),
-            len(stop_gtfs_ids),
-            len(stop_siri_ids),
+            len(gtfs_ids),
+            len(siri_ids),
         )
-        stop_sources = [
-            ("gtfs_ride_stops", openbus.fetch_planned_ride_stops, stop_gtfs_ids),
-            ("siri_ride_stops", openbus.fetch_actual_ride_stops, stop_siri_ids),
-        ]
-        for collection, fetch_stops, ride_ids in stop_sources:
-            if not ride_ids:
-                continue
-            rows = fetch_stops(session, day, ride_ids)
-            docs = raw_zone.to_raw_docs(rows, "id", day, f"stride/{collection}")
-            raw_zone.upsert_many(db[collection], docs)
+        if gtfs_ids:
+            save("gtfs_ride_stops", openbus.fetch_planned_ride_stops(session, day, gtfs_ids))
+        if siri_ids:
+            save("siri_ride_stops", openbus.fetch_actual_ride_stops(session, day, siri_ids))
 
 
 def check(day: date) -> None:
-    conn = psycopg2.connect(
-        host=config.DWH_HOST, port=config.DWH_PORT, dbname=config.DWH_DB,
-        user=config.DWH_USER, password=config.DWH_PASSWORD,
-    )  # fmt: skip
-    try:
+    """Run all warehouse data-quality checks for `day` and exit non-zero if any fail."""
+    with closing(
+        psycopg2.connect(
+            host=config.DWH_HOST,
+            port=config.DWH_PORT,
+            dbname=config.DWH_DB,
+            user=config.DWH_USER,
+            password=config.DWH_PASSWORD,
+        )
+    ) as conn:
         results = quality.run_checks(conn, day)
-    finally:
-        conn.close()
-    failed = [name for name, violations in results if violations]
-    if failed:
-        raise SystemExit(f"{len(failed)} data quality check(s) failed: {failed}")
+
+    failed_checks = [name for name, violations in results if violations]
+    if failed_checks:
+        raise SystemExit(f"{len(failed_checks)} data quality check(s) failed: {failed_checks}")
+
+
+STEP_HANDLERS = {
+    "load-pings": load_pings,
+    "extract": extract,
+    "check": check,
+}
 
 
 def main() -> None:
+    """Parse CLI arguments and run the requested batch step."""
     logging.basicConfig(
-        level=config.LOG_LEVEL, format="%(asctime)s %(levelname)-7s %(name)s | %(message)s"
+        level=config.LOG_LEVEL,
+        format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
     )
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=["load-pings", "extract", "check"])
+    parser.add_argument("step", choices=list(STEP_HANDLERS))
     parser.add_argument("--date", type=date.fromisoformat, default=None)
     args = parser.parse_args()
-    day = args.date or default_day()
-    {"load-pings": load_pings, "extract": extract, "check": check}[args.step](day)
+
+    day = args.date or (datetime.now(openbus.ISRAEL_TZ).date() - timedelta(days=1))
+    STEP_HANDLERS[args.step](day)
 
 
 if __name__ == "__main__":

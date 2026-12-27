@@ -1,24 +1,23 @@
-"""OpenBus (Stride API) extraction for the daily batch: planned vs. actual rides.
+"""OpenBus (Stride API) client for the daily batch pipeline.
 
-    plan   : /gtfs_rides   - every ride the GTFS timetable planned for a service date
-    actual : /siri_rides   - every ride the operators actually reported over SIRI
-    dims   : /gtfs_routes  - line number, route name, operator (agency) per line
+This module downloads five datasets from the public Stride REST API:
+    1. /gtfs_rides/list       Planned rides from the GTFS timetable for a service date
+    2. /siri_rides/list       Actual rides reported by bus operators over SIRI
+    3. /gtfs_routes/list      Route metadata (line number, route name, operator name)
+    4. /gtfs_ride_stops/list  Planned stop-by-stop arrival times for selected rides
+    5. /siri_ride_stops/list  Actual stop-by-stop GPS arrivals for selected rides
 
-Everything is filtered to a set of lines (`line_refs`), because a whole day for the whole
-country is tens of thousands of rides and the public API is slow.
+Because querying the whole country at once is too slow on the public API, every fetch
+function splits the requested line or ride IDs into small chunks (`chunked`) and reads
+each chunk page by page using `limit`/`offset` pagination (`paged`).
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Iterator, Sequence
 from datetime import date, datetime, time, timedelta
-from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
-
-log = logging.getLogger("batch.openbus")
 
 STRIDE_URL = "https://open-bus-stride-api.hasadna.org.il"
 ISRAEL_TZ = ZoneInfo("Asia/Jerusalem")
@@ -36,30 +35,29 @@ SERVICE_DAY_TAIL = timedelta(hours=4)
 
 
 def service_day_window(day: date) -> tuple[datetime, datetime]:
-    """[local midnight of `day`, next local midnight + tail) as timezone-aware datetimes."""
+    """Return [local midnight of `day`, next local midnight + night tail) in Israel time."""
     start = datetime.combine(day, time.min, tzinfo=ISRAEL_TZ)
     end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=ISRAEL_TZ)
     return start, end + SERVICE_DAY_TAIL
 
 
-def chunked(items: Sequence[int], size: int) -> Iterator[list[int]]:
+def chunked(items: list[int], size: int):
+    """Split a list of IDs into fixed-size batches for API queries."""
     for start in range(0, len(items), size):
         yield list(items[start : start + size])
 
 
-def paged(
-    session: requests.Session, path: str, params: dict[str, Any], page_size: int = PAGE_SIZE
-) -> Iterator[dict[str, Any]]:
-    """Yields every row of a Stride `/list` endpoint, following limit/offset pages."""
+def paged(session: requests.Session, path: str, params: dict, page_size: int = PAGE_SIZE):
+    """Yield every row of a Stride `/list` endpoint by following limit/offset pages."""
     offset = 0
     while True:
-        resp = session.get(
+        response = session.get(
             f"{STRIDE_URL}{path}",
             params={**params, "limit": page_size, "offset": offset},
             timeout=180,
         )
-        resp.raise_for_status()
-        rows = resp.json()
+        response.raise_for_status()
+        rows = response.json()
         if not isinstance(rows, list):
             raise RuntimeError(f"{path}: unexpected response {str(rows)[:200]}")
         yield from rows
@@ -68,90 +66,83 @@ def paged(
         offset += page_size
 
 
-def _join(line_refs: list[int]) -> str:
-    return ",".join(str(ref) for ref in line_refs)
-
-
-def fetch_planned_rides(
-    session: requests.Session, day: date, line_refs: Sequence[int]
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for chunk in chunked(sorted(line_refs), LINES_PER_REQUEST):
-        params = {
-            "gtfs_route__date_from": day.isoformat(),
-            "gtfs_route__date_to": day.isoformat(),
-            "gtfs_route__line_refs": _join(chunk),
-        }
-        rows.extend(paged(session, "/gtfs_rides/list", params))
-    log.info("Planned rides (GTFS) for %s: %d", day, len(rows))
+def _fetch_by_ids(
+    session: requests.Session,
+    path: str,
+    id_param: str,
+    ids: list[int],
+    batch_size: int,
+    **filters: str,
+) -> list[dict]:
+    """Read every page for each sorted group of line or ride IDs."""
+    rows = []
+    for group in chunked(sorted(ids), batch_size):
+        params = {**filters, id_param: ",".join(map(str, group))}
+        rows.extend(paged(session, path, params))
     return rows
 
 
-def fetch_actual_rides(
-    session: requests.Session, day: date, line_refs: Sequence[int]
-) -> list[dict[str, Any]]:
-    # Filtering siri_rides by gtfs_route__date times out on the API side; the scheduled
-    # start time is indexed and fast.
+def fetch_planned_rides(session: requests.Session, day: date, line_refs: list[int]) -> list[dict]:
+    return _fetch_by_ids(
+        session,
+        "/gtfs_rides/list",
+        "gtfs_route__line_refs",
+        line_refs,
+        LINES_PER_REQUEST,
+        gtfs_route__date_from=day.isoformat(),
+        gtfs_route__date_to=day.isoformat(),
+    )
+
+
+def fetch_actual_rides(session: requests.Session, day: date, line_refs: list[int]) -> list[dict]:
+    # The API indexes scheduled start time. Filtering by GTFS date times out.
     start, end = service_day_window(day)
-    rows: list[dict[str, Any]] = []
-    for chunk in chunked(sorted(line_refs), LINES_PER_REQUEST):
-        params = {
-            "scheduled_start_time_from": start.isoformat(),
-            "scheduled_start_time_to": end.isoformat(),
-            "siri_route__line_refs": _join(chunk),
-        }
-        rows.extend(paged(session, "/siri_rides/list", params))
-    log.info("Actual rides (SIRI) for %s: %d", day, len(rows))
-    return rows
+    return _fetch_by_ids(
+        session,
+        "/siri_rides/list",
+        "siri_route__line_refs",
+        line_refs,
+        LINES_PER_REQUEST,
+        scheduled_start_time_from=start.isoformat(),
+        scheduled_start_time_to=end.isoformat(),
+    )
 
 
-def fetch_routes(
-    session: requests.Session, day: date, line_refs: Sequence[int]
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for chunk in chunked(sorted(line_refs), LINES_PER_REQUEST * 2):
-        params = {
-            "date_from": day.isoformat(),
-            "date_to": day.isoformat(),
-            "line_refs": _join(chunk),
-        }
-        rows.extend(paged(session, "/gtfs_routes/list", params))
-    log.info("GTFS routes for %s: %d", day, len(rows))
-    return rows
+def fetch_routes(session: requests.Session, day: date, line_refs: list[int]) -> list[dict]:
+    return _fetch_by_ids(
+        session,
+        "/gtfs_routes/list",
+        "line_refs",
+        line_refs,
+        LINES_PER_REQUEST * 2,
+        date_from=day.isoformat(),
+        date_to=day.isoformat(),
+    )
 
 
-# def fetch_planned_ride_stops(
-#     session: requests.Session, day: date, gtfs_ride_ids: Sequence[int]
-# ) -> list[dict[str, Any]]:
-#     rows: list[dict[str, Any]] = []
-#     for chunk in chunked(sorted(gtfs_ride_ids), RIDES_PER_STOP_REQUEST):
-#         params = {"gtfs_ride_ids": _join(chunk)}
-#         rows.extend(paged(session, "/gtfs_ride_stops/list", params))
-#     log.info("Planned ride stops (GTFS) for %s: %d", day, len(rows))
-#     return rows
 def fetch_planned_ride_stops(
-    session: requests.Session, day: date, gtfs_ride_ids: Sequence[int]
-) -> list[dict[str, Any]]:
-    # Stride requires an arrival_time window on /gtfs_ride_stops/list for partition pruning.
+    session: requests.Session, day: date, gtfs_ride_ids: list[int]
+) -> list[dict]:
+    # Stride requires an arrival_time window for partition pruning.
     start, end = service_day_window(day)
-    rows: list[dict[str, Any]] = []
-    for chunk in chunked(sorted(gtfs_ride_ids), RIDES_PER_STOP_REQUEST):
-        params = {
-            "gtfs_ride_ids": _join(chunk),
-            "arrival_time_from": start.isoformat(),
-            "arrival_time_to": end.isoformat(),
-        }
-        rows.extend(paged(session, "/gtfs_ride_stops/list", params))
-    log.info("Planned ride stops (GTFS) for %s: %d", day, len(rows))
-    return rows
+    return _fetch_by_ids(
+        session,
+        "/gtfs_ride_stops/list",
+        "gtfs_ride_ids",
+        gtfs_ride_ids,
+        RIDES_PER_STOP_REQUEST,
+        arrival_time_from=start.isoformat(),
+        arrival_time_to=end.isoformat(),
+    )
 
 
 def fetch_actual_ride_stops(
-    session: requests.Session, day: date, siri_ride_ids: Sequence[int]
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for chunk in chunked(sorted(siri_ride_ids), RIDES_PER_STOP_REQUEST):
-        params = {"siri_ride_ids": _join(chunk)}
-        rows.extend(paged(session, "/siri_ride_stops/list", params))
-    log.info("Actual ride stops (SIRI) for %s: %d", day, len(rows))
-    return rows
+    session: requests.Session, day: date, siri_ride_ids: list[int]
+) -> list[dict]:
+    return _fetch_by_ids(
+        session,
+        "/siri_ride_stops/list",
+        "siri_ride_ids",
+        siri_ride_ids,
+        RIDES_PER_STOP_REQUEST,
+    )

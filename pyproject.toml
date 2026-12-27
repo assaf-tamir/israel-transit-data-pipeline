@@ -1,7 +1,7 @@
 [project]
-name = "data-pipeline-poc"
+name = "transit-pipeline"
 version = "0.1.0"
-description = "Live data POC: OpenBus / ThreatFox -> Kafka -> Elasticsearch -> Kibana"
+description = "Israeli public transit data pipeline: OpenBus -> Kafka -> Spark / Elasticsearch -> Postgres DWH -> Streamlit"
 requires-python = ">=3.10"
 dependencies = [
   "confluent-kafka>=2.6",
@@ -34,8 +34,7 @@ markers = ["spark: needs pyspark and a local JVM (uv sync --group spark)"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-# Exploration scripts are throwaway notebooks-as-scripts, not part of the pipeline.
-extend-exclude = ["poc_*/explore_*.py", "poc_*/enrich_*.py", "data"]
+extend-exclude = ["data"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
