@@ -278,7 +278,8 @@ def test_fetch_daily_trends(monkeypatch):
     # Stop data still being processed by OpenBus is left out instead of showing -1.7 min.
     assert not incomplete["stop_data_complete"]
     assert incomplete["avg_stop_delay_min"] is None and incomplete["stop_on_time_pct"] is None
-    assert captured["params"] == ("סופרבוס", "סופרבוס", "סופרבוס", "סופרבוס")
+    assert "lines_all_days" in captured["sql"]
+    assert captured["params"] == ("סופרבוס",) * 6
 
 
 def test_summarize_weekday_vs_weekend():
@@ -338,3 +339,11 @@ def test_summarize_weekday_vs_weekend():
     assert weekend["avg_stop_delay_min"] is None
 
     assert data.summarize_weekday_vs_weekend([]) == []
+
+
+def test_mask_incomplete_stop_days_is_relative_to_typical_coverage() -> None:
+    rows = [{"stop_coverage_pct": c, "avg_stop_delay_min": 5.0} for c in (7.0, 8.0, 9.0, 2.0)]
+    rows.append({"stop_coverage_pct": None, "avg_stop_delay_min": None})
+    flags = [r["stop_data_complete"] for r in data.mask_incomplete_stop_days(rows)]
+    # Median 7.5% -> days under 3.75% are incomplete; low absolute coverage alone is fine.
+    assert flags == [True, True, True, False, False]

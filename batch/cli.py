@@ -10,6 +10,7 @@ Example usage:
     python -m batch.cli load-pings --date 2026-12-15
     python -m batch.cli extract    --date 2026-12-15
     python -m batch.cli check      --date 2026-12-15
+    python -m batch.cli top-lines  --date 2026-12-19   # fixed line set for BATCH_LINE_REFS
 
 If `--date` is omitted, yesterday in Israel local time is used. Every step is
 idempotent, so retrying a task or re-running a past day is always safe.
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import logging
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -49,6 +51,31 @@ def load_pings(day: date) -> None:
     log.info("Pings for %s from %d landing file(s): %s", day, len(files), dict(stats))
 
 
+def siri_rides_of_plan(siri_rows: Iterable[dict], plan_ids: set[int]) -> list[dict]:
+    """SIRI rides that belong to this service day's plan.
+
+    The actual-rides window overlaps the next day by the night tail, so the same SIRI ride
+    is fetched for two service days. Raw docs are keyed by ride id, so storing it under both
+    days would let the later run overwrite `service_date` and drop the ride from the earlier
+    day (counted as missed on a re-run). Unmatched rides are never used downstream.
+    """
+    return [
+        r
+        for r in siri_rows
+        if r.get("gtfs_ride_id") in plan_ids or r.get("route_gtfs_ride_id") in plan_ids
+    ]
+
+
+def analysed_lines(day: date, db: Database) -> list[int]:
+    """A fixed line set (BATCH_LINE_REFS) keeps days comparable; else the day's busiest."""
+    if config.BATCH_LINE_REFS:
+        log.info("Analysing the fixed set of %d lines", len(config.BATCH_LINE_REFS))
+        return list(config.BATCH_LINE_REFS)
+    lines = raw_zone.top_lines(db["vehicle_pings"], day, config.BATCH_MAX_LINES)
+    log.info("Analysing the %d busiest lines of %s", len(lines), day)
+    return lines
+
+
 def _collect_stop_ride_ids(
     planned_rides: list[dict],
     actual_rides: list[dict],
@@ -75,23 +102,23 @@ def _collect_stop_ride_ids(
 def extract(day: date) -> None:
     """Extract planned/actual rides, routes, and stop arrivals from OpenBus into MongoDB."""
     database = raw_db()
-    lines = raw_zone.top_lines(database["vehicle_pings"], day, config.BATCH_MAX_LINES)
+    lines = analysed_lines(day, database)
     if not lines:
         raise SystemExit(
             f"No GPS pings with line_ref for {day}: run load-pings first, or the stream "
             "was not running that day."
         )
-    log.info("Analysing the %d busiest lines of %s", len(lines), day)
 
     def save(collection: str, rows: list[dict]) -> None:
         log.info("Fetched %d rows for %s on %s", len(rows), collection, day)
         docs = raw_zone.to_raw_docs(rows, "id", day, f"stride/{collection}")
-        raw_zone.upsert_many(database[collection], docs)
+        raw_zone.replace_day(database[collection], day, docs)
 
     with http_session() as session:
         planned = openbus.fetch_planned_rides(session, day, lines)
         save("gtfs_rides", planned)
-        actual = openbus.fetch_actual_rides(session, day, lines)
+        plan_ids = {ride["id"] for ride in planned if ride.get("id") is not None}
+        actual = siri_rides_of_plan(openbus.fetch_actual_rides(session, day, lines), plan_ids)
         save("siri_rides", actual)
         save("gtfs_routes", openbus.fetch_routes(session, day, lines))
 
@@ -106,10 +133,8 @@ def extract(day: date) -> None:
             len(gtfs_ids),
             len(siri_ids),
         )
-        if gtfs_ids:
-            save("gtfs_ride_stops", openbus.fetch_planned_ride_stops(session, day, gtfs_ids))
-        if siri_ids:
-            save("siri_ride_stops", openbus.fetch_actual_ride_stops(session, day, siri_ids))
+        save("gtfs_ride_stops", openbus.fetch_planned_ride_stops(session, day, gtfs_ids))
+        save("siri_ride_stops", openbus.fetch_actual_ride_stops(session, day, siri_ids))
 
 
 def check(day: date) -> None:
@@ -130,10 +155,17 @@ def check(day: date) -> None:
         raise SystemExit(f"{len(failed_checks)} data quality check(s) failed: {failed_checks}")
 
 
+def print_top_lines(day: date) -> None:
+    """Prints a BATCH_LINE_REFS value: the busiest lines of the 7 days ending on `day`."""
+    lines = raw_zone.top_lines_in_window(raw_db()["vehicle_pings"], day, 7, config.BATCH_MAX_LINES)
+    print(f"BATCH_LINE_REFS={','.join(map(str, lines))}")
+
+
 STEP_HANDLERS = {
     "load-pings": load_pings,
     "extract": extract,
     "check": check,
+    "top-lines": print_top_lines,
 }
 
 

@@ -98,18 +98,28 @@ def _deduplicate_actual_rides(actual: DataFrame, plan: DataFrame) -> DataFrame:
         actual = actual.join(plan_ids, resolved_key == plan_ids["_plan_gtfs_id"], "left")
         resolved_key = F.coalesce(F.col("_plan_gtfs_id"), F.col("route_gtfs_ride_id").cast("long"))
 
+    scheduled_start = (
+        F.to_timestamp("scheduled_start_time")
+        if "scheduled_start_time" in actual.columns
+        else F.lit(None).cast("timestamp")
+    )
     actual_keyed = actual.select(
         resolved_key.alias("gtfs_ride_id"),
         F.col("id").cast("long").alias("siri_ride_id"),
-        F.col("vehicle_ref").cast("string"),
+        F.col("vehicle_ref").cast("string").alias("vehicle_ref"),
         F.col("duration_minutes").cast("double").alias("actual_duration_min"),
-    )
-    # If several SIRI journeys claim the same planned ride, keep the longest/non-null report.
+        scheduled_start.alias("_scheduled_start"),
+    ).where(F.col("gtfs_ride_id").isNotNull())
+
+    start_gap = F.abs(F.unix_timestamp("_scheduled_start") - F.unix_timestamp("planned_start"))
+    # Prefer a reported duration, then the closest scheduled start, then the newest ride.
     return _latest_per_key(
-        actual_keyed.where(F.col("gtfs_ride_id").isNotNull()),
+        actual_keyed.join(plan.select("gtfs_ride_id", "planned_start"), "gtfs_ride_id"),
         "gtfs_ride_id",
-        F.col("actual_duration_min").desc_nulls_last(),
-    )
+        F.col("actual_duration_min").isNull().asc(),
+        start_gap.asc_nulls_last(),
+        F.col("siri_ride_id").desc(),
+    ).drop("_scheduled_start", "planned_start")
 
 
 def silver_rides(planned: DataFrame, actual: DataFrame) -> DataFrame:

@@ -568,15 +568,15 @@ def render_weekly_trends(trends_df: pd.DataFrame) -> None:
     ].tolist()
     if incomplete:
         st.caption(
-            f"בימים {', '.join(incomplete)} כיסוי התחנות נמוך מ־{data.MIN_STOP_COVERAGE_PCT:.0f}%. "
-            "ימים אלה אינם נכללים בממוצעי האיחור. "
-            "אפשר לבדוק אם נוספו נתונים ולהריץ שוב את יום השירות.",
+            f"כיסוי התחנות של {', '.join(incomplete)} נמוך מ־{data.STOP_COVERAGE_MIN_RATIO:.0%} "
+            "מהיום הטיפוסי (הנתונים עדיין בעיבוד ב־OpenBus), ולכן הוא אינו נכלל בממוצעי "
+            "האיחור. הריצו את היום מחדש בעוד יומיים.",
             text_alignment="center",
         )
-    if trends_df["analyzed_lines"].nunique() > 1:
+    if int(trends_df["lines_all_days"].max()) > int(trends_df["analyzed_lines"].max()):
         st.caption(
-            "מספר הקווים שנותחו משתנה בין הימים, ולכן ההשוואה בין ימים היא בקירוב. "
-            "השוו גם את מספר הקווים ואת שיעור הכיסוי בכל יום.",
+            "בכל יום נותחה קבוצת קווים אחרת (הקווים העמוסים של אותו יום), ולכן ההשוואה בין "
+            "ימים היא בקירוב. לקבוצת קווים קבועה הגדירו BATCH_LINE_REFS.",
             text_alignment="center",
         )
 

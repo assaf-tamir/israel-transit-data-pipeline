@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import statistics
 from contextlib import closing
 from datetime import date
 
@@ -17,9 +18,12 @@ import requests
 from dotenv import load_dotenv
 from psycopg2.extras import RealDictCursor
 
-# OpenBus Stride fills the nearest GPS point of each SIRI stop with a lag of a few days;
-# days below this observed-stop share are masked out of daily stop-delay averages.
-MIN_STOP_COVERAGE_PCT = float(os.getenv("MIN_STOP_COVERAGE_PCT", "20"))
+# OpenBus Stride fills the nearest GPS point for only a fraction of SIRI stops (~10% on a
+# normal day), and for the latest day it is still being filled. Coverage is therefore judged
+# relative to the other loaded days: a day below this share of the median coverage is treated
+# as incomplete, and its stop delay is left out of averages instead of skewing them.
+STOP_COVERAGE_MIN_RATIO = float(os.getenv("STOP_COVERAGE_MIN_RATIO", "0.5"))
+
 TRANSIT_INDEX = os.getenv("TRANSIT_INDEX", "transit-buses")
 LINE_SPEED_INDEX = os.getenv("LINE_SPEED_INDEX", "transit-line-speed")
 
@@ -204,19 +208,29 @@ def fetch_daily_trends(operator_name: str | None = None) -> list[dict]:
             JOIN dwh.dim_operator o USING (operator_key)
             WHERE (%s IS NULL OR o.operator_name = %s)
             GROUP BY s.date_key
+        ),
+        line_set AS (
+            -- Distinct lines over all days: equal to the daily maximum when every day covers
+            -- the same line set (weekends only run a subset of it), larger when sets differ.
+            SELECT count(DISTINCT a.line_key)::int AS lines_all_days
+            FROM dwh.agg_line_daily a
+            JOIN dwh.dim_operator o USING (operator_key)
+            WHERE (%s IS NULL OR o.operator_name = %s)
         )
         SELECT d.full_date, d.day_name, d.is_weekend,
-               l.analyzed_lines, l.planned_rides, l.executed_rides, l.missed_rides,
+               l.analyzed_lines, ls.lines_all_days,
+               l.planned_rides, l.executed_rides, l.missed_rides,
                l.missed_pct, l.avg_duration_delta_min,
                st.stop_coverage_pct, coalesce(st.valid_delay_stops, 0) AS valid_delay_stops,
                st.avg_stop_delay_min, st.stop_on_time_pct
         FROM line_daily l
         JOIN dwh.dim_date d USING (date_key)
         LEFT JOIN stop_daily st USING (date_key)
+        CROSS JOIN line_set ls
         ORDER BY d.full_date
     """
-    rows = query_rows(sql, (operator_name, operator_name, operator_name, operator_name))
-    return [mask_incomplete_stop_days(row) for row in rows]
+    rows = query_rows(sql, (operator_name,) * 6)
+    return mask_incomplete_stop_days(rows)
 
 
 # -- Elasticsearch Queries --
@@ -364,15 +378,21 @@ def prepare_stop_map_rows(rows: list[dict]) -> list[dict]:
     return prepared
 
 
-def mask_incomplete_stop_days(row: dict) -> dict:
-    """Blank out stop KPIs on days whose stop data OpenBus has not finished processing."""
-    coverage = row.get("stop_coverage_pct")
-    complete = coverage is not None and float(coverage) >= MIN_STOP_COVERAGE_PCT
-    row["stop_data_complete"] = complete
-    if not complete:
-        row["avg_stop_delay_min"] = None
-        row["stop_on_time_pct"] = None
-    return row
+def mask_incomplete_stop_days(rows: list[dict]) -> list[dict]:
+    """Blank out stop KPIs of days whose stop coverage is far below the typical day."""
+    coverages = sorted(
+        float(r["stop_coverage_pct"]) for r in rows if r.get("stop_coverage_pct") is not None
+    )
+    median = statistics.median(coverages) if coverages else 0.0
+    min_coverage = STOP_COVERAGE_MIN_RATIO * median
+    for row in rows:
+        coverage = row.get("stop_coverage_pct")
+        complete = coverage is not None and float(coverage) > 0 and float(coverage) >= min_coverage
+        row["stop_data_complete"] = complete
+        if not complete:
+            row["avg_stop_delay_min"] = None
+            row["stop_on_time_pct"] = None
+    return rows
 
 
 def weighted_mean(rows: list[dict], value_key: str, weight_key: str) -> float | None:
