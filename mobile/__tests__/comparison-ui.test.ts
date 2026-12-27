@@ -756,14 +756,16 @@ describe("Bilingual complete & sparse example flows (Hebrew and English)", () =>
       const aExplain = explainDurations(rel!.alternatives[0], locale);
 
       if (locale === "he") {
-        expect(relHeadline).toBe("קחו את קו A לעקביות");
+        expect(t.scoreLabel).toBe("ציון אמינות");
+        expect(relHeadline).toBe("לאמינות מרבית, קחו את קו A");
         expect(relTradeoff).toContain("קו B");
         expect(relP90).toContain("18 דק'");
         expect(aExplain).toContain("P50");
         expect(aExplain).toContain("P90");
         expect(t.demoBadge).toContain("הדגמה");
       } else {
-        expect(relHeadline).toBe("Take A for consistency");
+        expect(t.scoreLabel).toBe("Reliability score");
+        expect(relHeadline).toBe("Take A for reliability");
         expect(relTradeoff).toBe("B usually saves 3 minutes.");
         expect(relP90).toContain("18 min");
         expect(aExplain).toContain("P50");
@@ -782,10 +784,10 @@ describe("Bilingual complete & sparse example flows (Hebrew and English)", () =>
       const fastTradeoff = formatTradeoff(fast!.tradeoff, vmFast.lineLabelByKey, locale);
       if (locale === "he") {
         expect(fastHeadline).toBe("קחו את קו B למהירות אופיינית");
-        expect(fastTradeoff).toContain("6");
+        expect(fastTradeoff).toBe("ציון האמינות של קו A גבוה ב־6 נקודות.");
       } else {
         expect(fastHeadline).toBe("Take B for a faster typical trip");
-        expect(fastTradeoff).toBe("A is more consistent by 6 points.");
+        expect(fastTradeoff).toBe("A has a reliability score 6 points higher.");
       }
     }
   );

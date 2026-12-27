@@ -235,7 +235,7 @@ def test_focus_demo_complete_renders_winner_and_scores_offline(monkeypatch):
 
     assert len(at.table) >= 1
     results_df = at.table[0].value
-    scores = list(results_df["ציון עקביות"])
+    scores = list(results_df["ציון אמינות"])
     assert "86" in scores
     assert "80" in scores
     assert any(btn.key == "tools_route_compare_results" for btn in at.button)
@@ -252,6 +252,7 @@ def test_focus_demo_complete_renders_winner_and_scores_offline(monkeypatch):
     fast_text = _all_rendered_text(at_fast)
     assert "מומלץ לבחור ב**קו B** לנסיעה המהירה ביותר" in fast_text
     assert "80 / 100" in fast_text
+    assert "ציון האמינות של קו A גבוה ב־6 נקודות" in fast_text
 
 
 def test_focus_demo_rejected_when_demo_flag_disabled(monkeypatch):
@@ -291,7 +292,7 @@ def test_focus_demo_sparse_shows_insufficient_evidence_without_zero_coercion(mon
     assert len(at.table) >= 1
     results_df = at.table[0].value
     # Missing scores / durations must be rendered as "—", never coerced to 0.
-    assert list(results_df["ציון עקביות"]) == ["—", "—"]
+    assert list(results_df["ציון אמינות"]) == ["—", "—"]
     assert list(results_df["חציון P50 (דק׳)"]) == ["—", "—"]
     assert list(results_df["אחוזון 90 (דק׳)"]) == ["—", "—"]
 

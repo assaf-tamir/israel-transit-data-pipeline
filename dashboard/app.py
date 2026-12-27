@@ -72,7 +72,7 @@ TABLE_LABELS = {
     "destination_coverage_pct": "כיסוי יעד (%)",
     "p50_min": "חציון P50 (דק׳)",
     "p90_min": "אחוזון 90 (דק׳)",
-    "score": "ציון עקביות",
+    "score": "ציון אמינות",
     "weather_group": "תנאי משקעים",
     "sample_dates": "ימי מדגם",
     "dry_p90_min": "P90 יבש (דק׳)",

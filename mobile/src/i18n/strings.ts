@@ -171,7 +171,7 @@ const HE_STRINGS: UiStrings = {
   insufficientEvidenceHeadline: "אין מספיק נתונים כדי להמליץ על קו",
   noHistoryHeadline: "אין היסטוריה עבור הבחירה הנוכחית",
   chooseVariantHeadline: "נדרש אימות חלופות קו",
-  scoreLabel: "ציון עקביות",
+  scoreLabel: "ציון אמינות",
   typicalLabel: "חצי מהנסיעות",
   p90Label: "9 מתוך 10 נסיעות",
   tooFewObservations: "אין מספיק תצפיות",
@@ -206,9 +206,9 @@ const HE_STRINGS: UiStrings = {
   excludedDatesTitle: "תאריכים שהוחרגו",
   noExcludedDates: "לא הוחרגו תאריכים בטווח שנבחר.",
   durationExplanationTitle: "כמה זמן ארכו הנסיעות שנמדדו?",
-  scoreDisclaimerTitle: "מה מודד הציון?",
+  scoreDisclaimerTitle: "מה מודד ציון האמינות?",
   scoreDisclaimerBody:
-    "הציון מסכם התאמת שירות היסטורית ודיוק הגעה ליעד. הוא אינו מבטיח הגעה לפגישה מסוימת. היעדר נתון GPS משמעו שירות לא מאומת, ולא הוכחת ביטול.",
+    "ציון האמינות משלב את שיעור הנסיעות המתוכננות שנמצא להן דיווח ביצוע עם שיעור ההגעה בזמן לתחנת היעד. הוא מבוסס על נתוני עבר ואינו מבטיח הגעה בזמן. דיווח GPS חסר אינו מוכיח שהנסיעה בוטלה.",
   weatherBreakdownTitle: "פירוט לפי מזג אוויר",
   weatherMatchedRidesLabel: "נסיעות עם תצפית מזג אוויר",
   weatherDryLabel: "9 מתוך 10 נסיעות במזג אוויר יבש",
@@ -280,7 +280,7 @@ const EN_STRINGS: UiStrings = {
   insufficientEvidenceHeadline: "Too little evidence to recommend a line",
   noHistoryHeadline: "No history for this selection",
   chooseVariantHeadline: "Line disambiguation required",
-  scoreLabel: "Score",
+  scoreLabel: "Reliability score",
   typicalLabel: "Half of trips",
   p90Label: "9 in 10 trips",
   tooFewObservations: "Too few observations",
@@ -315,9 +315,9 @@ const EN_STRINGS: UiStrings = {
   excludedDatesTitle: "Excluded dates",
   noExcludedDates: "No dates were excluded in this range.",
   durationExplanationTitle: "How long did the measured trips take?",
-  scoreDisclaimerTitle: "About the score",
+  scoreDisclaimerTitle: "About the reliability score",
   scoreDisclaimerBody:
-    "The score summarizes past service matching and destination punctuality. It cannot guarantee arriving for a meeting. Missing GPS is unconfirmed service, never proof of cancellation.",
+    "The reliability score combines the share of scheduled trips matched to service records with the share of measured arrivals that were on time at the destination. Past results do not guarantee an on-time arrival. Missing GPS data alone does not prove a cancellation.",
   weatherBreakdownTitle: "Weather breakdown",
   weatherMatchedRidesLabel: "Weather-matched rides",
   weatherDryLabel: "9 in 10 dry-weather trips",
@@ -548,7 +548,7 @@ export function translateValidationError(code: string, fallbackDetail: string, l
 }
 
 /**
- * Format server-computed consistency score safely.
+ * Format server-computed reliability score safely.
  * CRITICAL: `null`/`undefined` MUST display "Too few observations" (never coerced to 0),
  * while a measured `0` MUST display as "0/100".
  */
@@ -605,11 +605,11 @@ export function formatRecommendationHeadline(
 ): string {
   if (locale === "he") {
     return preference === "reliable"
-      ? `קחו את קו ${winnerLabel} לעקביות`
+      ? `לאמינות מרבית, קחו את קו ${winnerLabel}`
       : `קחו את קו ${winnerLabel} למהירות אופיינית`;
   }
   return preference === "reliable"
-    ? `Take ${winnerLabel} for consistency`
+    ? `Take ${winnerLabel} for reliability`
     : `Take ${winnerLabel} for a faster typical trip`;
 }
 
@@ -629,8 +629,8 @@ export function formatTradeoff(
   }
   if (tradeoff.code === "more_consistent") {
     return locale === "he"
-      ? `קו ${label} עקבי יותר ב-${tradeoff.points} נקודות.`
-      : `${label} is more consistent by ${tradeoff.points} points.`;
+      ? `ציון האמינות של קו ${label} גבוה ב־${tradeoff.points} נקודות.`
+      : `${label} has a reliability score ${tradeoff.points} points higher.`;
   }
   return null;
 }

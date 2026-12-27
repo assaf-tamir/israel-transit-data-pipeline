@@ -84,7 +84,7 @@ Verified on 27 December 2026 with the local warehouse. The ordered pair from Azr
 
 The [Open-Meteo](https://open-meteo.com/) pilot loaded 264 archive hours and 72 forecast hours for one site. A repeated archive run reused the original Mongo snapshot and retrieval timestamp. PostgreSQL retained one version per hour for that run. All 54 scheduled rides had matched weather. Both shared dates were dry at the selected hour, so the pilot cannot establish a wet-weather effect. Hourly precipitation was grouped as dry below 0.1 mm and wet otherwise, with missing amounts kept separate. Weather data is provided under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-**Synthetic examples.** The complete example ranks A first for consistency (86 against 80) and B first for typical time (11 against 14 minutes). The separate eight-Tuesday weather example gives A dry and wet P90 times of 18 and 23 minutes, and B 21 and 32 minutes. Each bar represents 20 valid segments over four dates. These examples check calculation and display behavior. They do not measure predictive improvement.
+**Synthetic examples.** The complete example ranks A first by reliability score (86 against 80) and B first for typical time (11 against 14 minutes). The separate eight-Tuesday weather example gives A dry and wet P90 times of 18 and 23 minutes, and B 21 and 32 minutes. Each bar represents 20 valid segments over four dates. These examples check calculation and display behavior. They do not measure predictive improvement.
 
 ![Expo web preview of the synthetic reliability example in Hebrew](images/results/route-comparison-mobile.png)
 
