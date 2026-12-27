@@ -142,7 +142,7 @@ class FasterTypicalTradeoff(BaseModel):
 
 
 class MoreConsistentTradeoff(BaseModel):
-    """Trade-off reported when the runner-up is more consistent than the fastest-typical winner."""
+    """The runner-up has a higher reliability score than the fastest typical line."""
 
     code: Literal["more_consistent"]
     line_key: int

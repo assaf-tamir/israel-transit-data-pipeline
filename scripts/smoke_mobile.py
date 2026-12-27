@@ -63,7 +63,7 @@ def exercise(page):
         label("דוגמה מלאה (A מול B)").wait_for()
         label("EN").click()
         label("Complete example (A vs B)").click()
-        label("Take A for consistency").wait_for()
+        label("Take A for reliability").wait_for()
         label("86/100").wait_for()
         label("Fastest typical trip").click()
         label("Take B for a faster typical trip").wait_for()

@@ -360,7 +360,9 @@ def _render_compare_recommendation(result: dict, ui: CompareUIHelpers) -> None:
         elif tradeoff and tradeoff.get("code") == "more_consistent":
             other = by_key.get(tradeoff["line_key"], runner_up)
             other_label = _line_display_label(other) if other else "הקו החלופי"
-            headline_parts.append(f"{other_label} עקבי יותר ב־{tradeoff['points']} נקודות.")
+            headline_parts.append(
+                f"ציון האמינות של {other_label} גבוה ב־{tradeoff['points']} נקודות."
+            )
 
         p90_adv = result.get("p90_advantage")
         if p90_adv:
@@ -400,7 +402,7 @@ def _render_compare_recommendation(result: dict, ui: CompareUIHelpers) -> None:
         )
         ui.metric_row(
             ("הקו המועדף", winner_label),
-            ("ציון עקביות", score_text),
+            ("ציון אמינות", score_text),
             ("חצי מהנסיעות (עד)", ui.format_minutes(winner.get("p50_min"), missing="—")),
             ("9 מכל 10 נסיעות (עד)", ui.format_minutes(winner.get("p90_min"), missing="—")),
         )
@@ -420,7 +422,7 @@ def _render_compare_recommendation(result: dict, ui: CompareUIHelpers) -> None:
         )
         ui.metric_row(
             ("תוצאת ההשוואה", "שוויון"),
-            ("ציון עקביות", score_text),
+            ("ציון אמינות", score_text),
             ("חצי מהנסיעות (עד)", ui.format_minutes(first.get("p50_min"), missing="—")),
             ("9 מכל 10 נסיעות (עד)", ui.format_minutes(first.get("p90_min"), missing="—")),
         )
@@ -462,7 +464,9 @@ def _render_compare_recommendation(result: dict, ui: CompareUIHelpers) -> None:
         fb_winner = fb_by_key.get(fallback.get("winner_line_key"))
         if fallback.get("status") == "ok" and fb_winner:
             score_part = (
-                f" · ציון {fb_winner['score']}/100" if fb_winner.get("score") is not None else ""
+                f" · ציון אמינות {fb_winner['score']}/100"
+                if fb_winner.get("score") is not None
+                else ""
             )
             fb_dur = _format_plain_duration_summary(fb_winner, ui.format_minutes)
             dur_part = f" · {fb_dur.rstrip('.')}" if fb_dur else ""
@@ -667,15 +671,16 @@ def _render_compare_expanders(result: dict) -> None:
     with st.expander("איך זה מחושב"):
         st.markdown(
             f"- **סוג החישוב:** {mode_label} לפי שעת הגעה מתוכננת לתחנת העלייה (שעון ישראל).\n"
-            f"- **ציון עקביות (0–100):** `100 × שיעור התאמת נסיעות × עמידה בזמנים בתחנת היעד` "
-            f"(הגעה בזמן מוגדרת כאיחור שבין {thresholds['on_time_min_delay_min']:+.0f} "
-            f"ל־{thresholds['on_time_max_delay_min']:+.0f} דקות). הציון מחושב על אותם ימים "
-            f"משותפים בלבד ואינו משתנה כשמשנים את העדפת הדירוג.\n"
+            "- **ציון אמינות (0–100)** מחושב לפי הנוסחה "
+            "`100 × שיעור התאמת הנסיעות × שיעור העמידה בזמנים בתחנת היעד` "
+            f"(הגעה בזמן היא עד {abs(thresholds['on_time_min_delay_min']):.0f} דקות הקדמה "
+            f"או עד {thresholds['on_time_max_delay_min']:.0f} דקות איחור). "
+            "הציון מבוסס על ימים משותפים בלבד ואינו משתנה כשמשנים את העדפת הדירוג.\n"
             f"- **נסיעות ללא תיעוד ביצוע:** היעדר תצפית GPS ב־SIRI משמעו נסיעה מתוכננת ללא "
             f"תיעוד ביצוע, ואינו מהווה לבדו הוכחה לביטול.\n"
             f"- **מהם P50 ו־P90?** חציון (P50) משמעו שחצי מהנסיעות שנמדדו ארכו זמן זה או פחות; "
             f"אחוזון 90 (P90) משמעו שכ־9 מתוך 10 מקטעים שנמדדו ארכו זמן זה או פחות.\n"
-            f"- **ספי מינימום לדירוג עקביות:** לפחות {thresholds['min_shared_dates']} ימים "
+            f"- **תנאי סף להצגת ציון האמינות:** לפחות {thresholds['min_shared_dates']} ימים "
             f"משותפים תקינים, לפחות {thresholds['min_planned']} נסיעות מתוכננות, לפחות "
             f"{thresholds['min_valid_destination']} תצפיות יעד תקינות, ולפחות "
             f"{int(thresholds['min_destination_coverage'] * 100)}% כיסוי יעד.\n"
