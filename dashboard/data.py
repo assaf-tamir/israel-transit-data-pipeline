@@ -7,23 +7,23 @@ Self-contained (no imports from `common/`) so the dashboard runs in its own cont
 
 from __future__ import annotations
 
+import logging
 import math
 import os
-import statistics
-from contextlib import closing
-from datetime import date
+from contextlib import closing, contextmanager
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import psycopg2
 import requests
 from dotenv import load_dotenv
 from psycopg2.extras import RealDictCursor
 
-# OpenBus Stride fills the nearest GPS point for only a fraction of SIRI stops (~10% on a
-# normal day), and for the latest day it is still being filled. Coverage is therefore judged
-# relative to the other loaded days: a day below this share of the median coverage is treated
-# as incomplete, and its stop delay is left out of averages instead of skewing them.
-STOP_COVERAGE_MIN_RATIO = float(os.getenv("STOP_COVERAGE_MIN_RATIO", "0.5"))
+from dashboard.coverage import STOP_COVERAGE_MIN_RATIO as STOP_COVERAGE_MIN_RATIO
+from dashboard.coverage import mask_incomplete_stop_days as mask_incomplete_stop_days
 
+ISRAEL_TZ = ZoneInfo("Asia/Jerusalem")
+COMPARE_STATEMENT_TIMEOUT_MS = int(os.getenv("COMPARE_STATEMENT_TIMEOUT_MS", "10000"))
 TRANSIT_INDEX = os.getenv("TRANSIT_INDEX", "transit-buses")
 LINE_SPEED_INDEX = os.getenv("LINE_SPEED_INDEX", "transit-line-speed")
 
@@ -62,14 +62,53 @@ def get_es_url() -> str:
     return os.getenv("ES_URL", "http://127.0.0.1:9200").rstrip("/")
 
 
-def query_rows(sql: str, params: tuple | None = None) -> list[dict]:
+def query_rows(sql: str, params: tuple | None = None, conn=None) -> list[dict]:
     """Run a read-only SELECT query against PostgreSQL as `analyst_ro`."""
+    if conn is not None:
+        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(sql, params)
+            return [dict(row) for row in cursor.fetchall()]
+
     with (
-        closing(psycopg2.connect(**get_pg_config())) as conn,
-        conn.cursor(cursor_factory=RealDictCursor) as cursor,
+        closing(
+            psycopg2.connect(
+                **get_pg_config(),
+                options=f"-c statement_timeout={COMPARE_STATEMENT_TIMEOUT_MS}",
+            )
+        ) as own_conn,
+        own_conn.cursor(cursor_factory=RealDictCursor) as cursor,
     ):
         cursor.execute(sql, params)
         return [dict(row) for row in cursor.fetchall()]
+
+
+def _run_query(sql: str, params: tuple | None = None, conn=None) -> list[dict]:
+    """Call `query_rows` without passing `conn` when None so 2-arg test stubs stay compatible."""
+    if conn is None:
+        return query_rows(sql, params)
+    return query_rows(sql, params, conn=conn)
+
+
+@contextmanager
+def read_snapshot(statement_timeout_ms: int = COMPARE_STATEMENT_TIMEOUT_MS):
+    """Open a single read-only REPEATABLE READ connection for consistent multi-query reads."""
+    timeout_ms = max(0, int(statement_timeout_ms))
+    conn = psycopg2.connect(**get_pg_config())
+    try:
+        conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+        with conn.cursor() as cursor:
+            cursor.execute("SET LOCAL statement_timeout = %s", (timeout_ms,))
+        yield conn
+    finally:
+        try:
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+def _escape_like(text: str) -> str:
+    """Escape SQL LIKE wildcards so literal user input cannot match arbitrary text."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 # -- Postgres Queries --
@@ -233,6 +272,348 @@ def fetch_daily_trends(operator_name: str | None = None) -> list[dict]:
     return mask_incomplete_stop_days(rows)
 
 
+# -- Route Comparison & Line History Queries --
+
+
+def fetch_latest_completed_service_date(today_il: date | None = None, conn=None) -> date | None:
+    """Return the latest service date in `dwh.agg_line_daily` strictly before today in Israel."""
+    cutoff = today_il or datetime.now(ISRAEL_TZ).date()
+    sql = """
+        SELECT max(d.full_date) AS latest_date
+        FROM dwh.agg_line_daily a
+        JOIN dwh.dim_date d USING (date_key)
+        WHERE d.full_date < %s
+    """
+    rows = _run_query(sql, (cutoff,), conn=conn)
+    if not rows:
+        return None
+    return rows[0].get("latest_date")
+
+
+def search_stops(
+    q: str,
+    origin: int | None = None,
+    limit: int = 5,
+    offset: int = 0,
+    conn=None,
+) -> dict:
+    """Search stops by code, name or city, optionally limited to stops downstream of `origin`."""
+    query_text = (q or "").strip()
+    page_limit = max(1, min(int(limit), 20))
+    page_offset = max(0, int(offset))
+
+    conditions: list[str] = []
+    params: list = []
+
+    if query_text:
+        pattern = f"%{_escape_like(query_text)}%"
+        conditions.append(
+            "(s.stop_key::text = %s "
+            "OR s.stop_name ILIKE %s ESCAPE '\\' "
+            "OR coalesce(s.city, '') ILIKE %s ESCAPE '\\')"
+        )
+        params.extend([query_text, pattern, pattern])
+
+    if origin is not None:
+        origin_key = int(origin)
+        conditions.append("s.stop_key <> %s")
+        conditions.append(
+            "EXISTS ("
+            "SELECT 1 FROM dwh.fact_ride_stop a "
+            "JOIN dwh.fact_ride_stop b USING (gtfs_ride_id, date_key, line_key, operator_key) "
+            "WHERE a.stop_key = %s AND b.stop_key = s.stop_key "
+            "AND a.stop_sequence < b.stop_sequence"
+            ")"
+        )
+        params.extend([origin_key, origin_key])
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    order_clause = (
+        "ORDER BY (s.stop_key::text = %s) DESC, s.stop_name, s.stop_key"
+        if query_text
+        else "ORDER BY s.stop_name, s.stop_key"
+    )
+    if query_text:
+        params.append(query_text)
+
+    params.extend([page_limit + 1, page_offset])
+    sql = f"""
+        SELECT s.stop_key, s.stop_name AS name, coalesce(s.city, '') AS city
+        FROM dwh.dim_stop s
+        {where_clause}
+        {order_clause}
+        LIMIT %s OFFSET %s
+    """
+    rows = _run_query(sql, tuple(params), conn=conn)
+    has_more = len(rows) > page_limit
+    items = [
+        {
+            "stop_key": int(row["stop_key"]),
+            "name": row.get("name") or row.get("stop_name") or "",
+            "city": row.get("city") or "",
+        }
+        for row in rows[:page_limit]
+    ]
+    return {
+        "items": items,
+        "next_offset": page_offset + page_limit if has_more else None,
+    }
+
+
+def fetch_pair_rides(
+    origin: int,
+    destination: int,
+    date_from_key: int,
+    date_to_key: int,
+    line_keys: list[int] | None = None,
+    operator_key: int | None = None,
+    conn=None,
+) -> list[dict]:
+    """Fetch planned rides passing `origin` before `destination` (Query A)."""
+    extra_filters: list[str] = []
+    params: list = [int(origin), int(destination), int(date_from_key), int(date_to_key)]
+
+    if line_keys is not None:
+        if not line_keys:
+            return []
+        extra_filters.append("AND a.line_key = ANY(%s)")
+        params.append([int(k) for k in line_keys])
+
+    if operator_key is not None:
+        extra_filters.append("AND a.operator_key = %s")
+        params.append(int(operator_key))
+
+    filter_sql = ("\n          " + "\n          ".join(extra_filters)) if extra_filters else ""
+    sql = f"""
+        WITH pairs AS (
+            SELECT a.gtfs_ride_id, a.line_key, a.operator_key, a.date_key,
+                   a.stop_sequence AS board_seq, b.stop_sequence AS exit_seq,
+                   a.planned_arrival AS board_at, b.planned_arrival AS exit_at,
+                   a.actual_arrival AS board_seen, b.actual_arrival AS exit_seen,
+                   a.arrival_delay_min AS board_delay, b.arrival_delay_min AS exit_delay,
+                   count(*) OVER (PARTITION BY a.gtfs_ride_id) AS pair_count
+            FROM dwh.fact_ride_stop a
+            JOIN dwh.fact_ride_stop b USING (gtfs_ride_id, date_key, line_key, operator_key)
+            WHERE a.stop_key = %s AND b.stop_key = %s
+              AND a.stop_sequence < b.stop_sequence
+              AND a.date_key BETWEEN %s AND %s{filter_sql}
+        )
+        SELECT p.*, r.is_executed, d.full_date, d.day_of_week,
+               l.line_number, l.route_name, l.route_direction, o.operator_name
+        FROM pairs p
+        JOIN dwh.fact_ride r USING (gtfs_ride_id, date_key, line_key, operator_key)
+        JOIN dwh.dim_date d USING (date_key)
+        JOIN dwh.dim_line l USING (line_key)
+        JOIN dwh.dim_operator o ON o.operator_key = p.operator_key
+        ORDER BY p.date_key, p.line_key, p.board_at, p.gtfs_ride_id, p.board_seq, p.exit_seq
+    """
+    return _run_query(sql, tuple(params), conn=conn)
+
+
+def fetch_line_coverage(
+    date_from_key: int,
+    date_to_key: int,
+    line_keys: list[int],
+    conn=None,
+) -> list[dict]:
+    """Fetch daily stop coverage per `(operator_key, line_key)` before time filtering (Query B)."""
+    if not line_keys:
+        return []
+    sql = """
+        SELECT date_key, line_key, operator_key,
+               round(100.0 * sum(observed_stops) / nullif(sum(planned_stops), 0), 1)
+                   AS stop_coverage_pct
+        FROM dwh.agg_stop_daily
+        WHERE date_key BETWEEN %s AND %s AND line_key = ANY(%s)
+        GROUP BY date_key, line_key, operator_key
+    """
+    params = (int(date_from_key), int(date_to_key), [int(k) for k in line_keys])
+    return _run_query(sql, params, conn=conn)
+
+
+def _is_missing_weather_error(exc: Exception) -> bool:
+    if isinstance(exc, (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege)):
+        return True
+    if getattr(exc, "pgcode", None) in ("42P01", "42501"):
+        return True
+    return isinstance(exc, psycopg2.ProgrammingError) and "does not exist" in str(exc).lower()
+
+
+def fetch_weather_hours(
+    stop_key: int,
+    start_utc: datetime,
+    end_utc: datetime,
+    source_kind: str = "archive",
+    decision_at: datetime | None = None,
+    max_age_min: int = int(os.getenv("WEATHER_FORECAST_MAX_AGE_MIN", "120")),
+    conn=None,
+) -> dict | None:
+    """Fetch latest deduplicated hourly weather per UTC hour for `stop_key`, or None if absent."""
+    if source_kind not in ("archive", "forecast"):
+        raise ValueError(f"Unsupported weather source_kind: {source_kind}")
+
+    if source_kind == "archive":
+        sql = """
+            SELECT DISTINCT ON (h.hour_start_utc)
+                   h.hour_start_utc, h.precipitation_mm, h.probability_pct,
+                   h.fetched_at, h.model_run_at, h.source_kind, m.site_key
+            FROM dwh.stop_weather_site m
+            JOIN dwh.weather_hour h ON h.site_key = m.site_key
+            WHERE m.stop_key = %s
+              AND h.source_kind = 'archive'
+              AND h.hour_start_utc >= %s AND h.hour_start_utc <= %s
+            ORDER BY h.hour_start_utc, h.fetched_at DESC
+        """
+        params: tuple = (int(stop_key), start_utc, end_utc)
+    else:
+        if decision_at is None:
+            raise ValueError("decision_at is required for forecast weather lookup")
+        sql = """
+            SELECT DISTINCT ON (h.hour_start_utc)
+                   h.hour_start_utc, h.precipitation_mm, h.probability_pct,
+                   h.fetched_at, h.model_run_at, h.source_kind, m.site_key
+            FROM dwh.stop_weather_site m
+            JOIN dwh.weather_hour h ON h.site_key = m.site_key
+            WHERE m.stop_key = %s
+              AND h.source_kind = 'forecast'
+              AND h.hour_start_utc >= %s AND h.hour_start_utc <= %s
+              AND h.fetched_at <= %s
+              AND h.fetched_at >= %s - make_interval(mins => %s)
+              AND (h.model_run_at IS NULL OR h.model_run_at <= %s)
+            ORDER BY h.hour_start_utc, h.fetched_at DESC
+        """
+        params = (
+            int(stop_key),
+            start_utc,
+            end_utc,
+            decision_at,
+            decision_at,
+            int(max_age_min),
+            decision_at,
+        )
+
+    use_savepoint = conn is not None and hasattr(conn, "cursor")
+    if use_savepoint:
+        with conn.cursor() as cursor:
+            cursor.execute("SAVEPOINT weather_lookup")
+    try:
+        rows = _run_query(sql, params, conn=conn)
+    except psycopg2.Error as exc:
+        if use_savepoint:
+            with conn.cursor() as cursor:
+                cursor.execute("ROLLBACK TO SAVEPOINT weather_lookup")
+                cursor.execute("RELEASE SAVEPOINT weather_lookup")
+        if _is_missing_weather_error(exc):
+            return None
+        raise
+    else:
+        if use_savepoint:
+            with conn.cursor() as cursor:
+                cursor.execute("RELEASE SAVEPOINT weather_lookup")
+
+    return {row["hour_start_utc"]: row for row in rows}
+
+
+def fetch_optional_weather(origin: int, start: date, end: date, conn) -> dict | None:
+    """An unavailable archive must not prevent a comparison of loaded rides."""
+    try:
+        return fetch_weather_hours(
+            origin,
+            datetime.combine(start - timedelta(days=1), time.min, tzinfo=timezone.utc),
+            datetime.combine(end + timedelta(days=2), time.max, tzinfo=timezone.utc),
+            source_kind="archive",
+            conn=conn,
+        )
+    except psycopg2.Error as exc:
+        logging.getLogger(__name__).warning("Weather lookup failed: %s", type(exc).__name__)
+        return None
+
+
+def search_lines(number: str, limit: int = 20, conn=None) -> list[dict]:
+    """Look up route variants matching a printed line number (text)."""
+    line_text = (number or "").strip()
+    if not line_text:
+        return []
+    row_limit = max(1, min(int(limit), 50))
+    sql = """
+        SELECT l.line_key, l.operator_key, o.operator_name,
+               l.line_number, l.route_name, l.route_direction
+        FROM dwh.dim_line l
+        JOIN dwh.dim_operator o USING (operator_key)
+        WHERE l.line_number = %s
+        ORDER BY o.operator_name, l.route_name, l.route_direction, l.line_key
+        LIMIT %s
+    """
+    return _run_query(sql, (line_text, row_limit), conn=conn)
+
+
+def fetch_line_info(line_key: int, operator_key: int, conn=None) -> dict | None:
+    """Return metadata for one `(line_key, operator_key)` variant, or None if not found."""
+    sql = """
+        SELECT l.line_key, l.operator_key, o.operator_name,
+               l.line_number, l.route_name, l.route_direction
+        FROM dwh.dim_line l
+        JOIN dwh.dim_operator o USING (operator_key)
+        WHERE l.line_key = %s AND l.operator_key = %s
+        LIMIT 1
+    """
+    rows = _run_query(sql, (int(line_key), int(operator_key)), conn=conn)
+    return rows[0] if rows else None
+
+
+def fetch_line_history(
+    line_key: int,
+    operator_key: int,
+    history_from: date,
+    history_to: date,
+    weekday_num: int | None,
+    departure_hour: int,
+    conn=None,
+) -> dict:
+    """Aggregate full-route history for one line variant (telegram-bot.md Section 5 SQL)."""
+    weekday_filter = "AND d.day_of_week = %s " if weekday_num is not None else ""
+    sql = f"""
+        SELECT count(*) AS planned,
+               count(*) FILTER (WHERE r.is_executed) AS matched,
+               count(DISTINCT r.date_key) AS service_days,
+               count(r.actual_duration_min) FILTER (WHERE r.is_executed AND NOT r.duration_outlier)
+                   AS duration_samples,
+               count(DISTINCT r.date_key) FILTER (
+                   WHERE r.is_executed AND NOT r.duration_outlier
+                     AND r.actual_duration_min IS NOT NULL
+               ) AS duration_days,
+               percentile_cont(ARRAY[0.50, 0.90])
+                   WITHIN GROUP (ORDER BY r.actual_duration_min::double precision)
+                   FILTER (WHERE r.is_executed AND NOT r.duration_outlier
+                           AND r.actual_duration_min IS NOT NULL) AS duration_minutes,
+               max(d.full_date) AS last_service_date
+        FROM dwh.fact_ride r
+        JOIN dwh.dim_date d USING (date_key)
+        WHERE r.line_key = %s AND r.operator_key = %s
+          AND d.full_date BETWEEN %s AND %s
+          {weekday_filter}AND r.planned_start_hour = %s
+    """
+    if weekday_num is not None:
+        params: tuple = (
+            int(line_key),
+            int(operator_key),
+            history_from,
+            history_to,
+            int(weekday_num),
+            int(departure_hour),
+        )
+    else:
+        params = (
+            int(line_key),
+            int(operator_key),
+            history_from,
+            history_to,
+            int(departure_hour),
+        )
+    rows = _run_query(sql, params, conn=conn)
+    return rows[0] if rows else {}
+
+
 # -- Elasticsearch Queries --
 
 
@@ -376,23 +757,6 @@ def prepare_stop_map_rows(rows: list[dict]) -> list[dict]:
             }
         )
     return prepared
-
-
-def mask_incomplete_stop_days(rows: list[dict]) -> list[dict]:
-    """Blank out stop KPIs of days whose stop coverage is far below the typical day."""
-    coverages = sorted(
-        float(r["stop_coverage_pct"]) for r in rows if r.get("stop_coverage_pct") is not None
-    )
-    median = statistics.median(coverages) if coverages else 0.0
-    min_coverage = STOP_COVERAGE_MIN_RATIO * median
-    for row in rows:
-        coverage = row.get("stop_coverage_pct")
-        complete = coverage is not None and float(coverage) > 0 and float(coverage) >= min_coverage
-        row["stop_data_complete"] = complete
-        if not complete:
-            row["avg_stop_delay_min"] = None
-            row["stop_on_time_pct"] = None
-    return rows
 
 
 def weighted_mean(rows: list[dict], value_key: str, weight_key: str) -> float | None:

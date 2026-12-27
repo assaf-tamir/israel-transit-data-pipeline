@@ -13,6 +13,11 @@ dependencies = [
 ]
 
 [dependency-groups]
+api = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.32,<1",
+  "httpx>=0.27,<1",
+]
 dev = [
   "pytest>=8.3",
   "ruff>=0.8",
@@ -34,7 +39,7 @@ markers = ["spark: needs pyspark and a local JVM (uv sync --group spark)"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-extend-exclude = ["data"]
+extend-exclude = ["data", "mobile"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]

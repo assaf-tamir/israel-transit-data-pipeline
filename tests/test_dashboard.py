@@ -1,8 +1,10 @@
 """Unit tests for the Streamlit dashboard read-only data layer."""
 
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
+import psycopg2
+import pytest
 import requests
 
 from dashboard import data
@@ -347,3 +349,181 @@ def test_mask_incomplete_stop_days_is_relative_to_typical_coverage() -> None:
     flags = [r["stop_data_complete"] for r in data.mask_incomplete_stop_days(rows)]
     # Median 7.5% -> days under 3.75% are incomplete; low absolute coverage alone is fine.
     assert flags == [True, True, True, False, False]
+
+
+# -- Route Comparison & Line History Data Layer Tests --
+
+
+def test_read_snapshot_sets_repeatable_read_and_cleans_up(monkeypatch):
+    events = []
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params=None):
+            events.append(("execute", sql, params))
+
+        def fetchall(self):
+            return [{"ok": 1}]
+
+    class _FakeConn:
+        def set_session(self, **kwargs):
+            events.append(("set_session", kwargs))
+
+        def cursor(self, cursor_factory=None):
+            return _FakeCursor()
+
+        def rollback(self):
+            events.append(("rollback",))
+
+        def close(self):
+            events.append(("close",))
+
+    monkeypatch.setattr(data.psycopg2, "connect", lambda **_kw: _FakeConn())
+
+    with data.read_snapshot(statement_timeout_ms=5000) as conn:
+        rows = data.query_rows("SELECT 1 AS ok", conn=conn)
+
+    assert rows == [{"ok": 1}]
+    assert events[0] == (
+        "set_session",
+        {"isolation_level": "REPEATABLE READ", "readonly": True, "autocommit": False},
+    )
+    assert events[1] == ("execute", "SET LOCAL statement_timeout = %s", (5000,))
+    assert ("rollback",) in events
+    assert events[-1] == ("close",)
+
+
+def test_search_stops_escapes_wildcards_paginates_and_filters_downstream(monkeypatch):
+    rows = [
+        {"stop_key": 20353, "name": "HaHagana", "city": "Tel Aviv"},
+        {"stop_key": 20354, "name": "HaHagana 2", "city": "Tel Aviv"},
+        {"stop_key": 20355, "name": "HaHagana 3", "city": "Tel Aviv"},
+    ]
+    captured = _stub_query(monkeypatch, rows)
+    res = data.search_stops("100%_test", origin=21472, limit=2, offset=4)
+
+    assert len(res["items"]) == 2
+    assert res["items"][0] == {"stop_key": 20353, "name": "HaHagana", "city": "Tel Aviv"}
+    assert res["next_offset"] == 6
+    assert "EXISTS" in captured["sql"]
+    assert "%100\\%\\_test%" in captured["params"]
+    assert 21472 in captured["params"]
+
+    # Cap limit at 20 and return next_offset=None when fewer rows than limit+1 arrive.
+    captured_cap = _stub_query(monkeypatch, [rows[0]])
+    res_cap = data.search_stops("20353", limit=99, offset=0)
+    assert res_cap["next_offset"] is None
+    assert captured_cap["params"][-2:] == (21, 0)
+
+
+def test_fetch_pair_rides_and_coverage_sql_params(monkeypatch):
+    captured = _stub_query(monkeypatch, [{"gtfs_ride_id": 1, "pair_count": 1}])
+    rows = data.fetch_pair_rides(21472, 20353, 20261213, 20261220)
+    assert len(rows) == 1
+    assert "dwh.fact_ride_stop" in captured["sql"]
+    assert "pair_count" in captured["sql"]
+    assert captured["params"] == (21472, 20353, 20261213, 20261220)
+
+    captured_filtered = _stub_query(monkeypatch, [])
+    data.fetch_pair_rides(
+        21472, 20353, 20261213, 20261220, line_keys=[43959, 43399], operator_key=16
+    )
+    assert "ANY(%s)" in captured_filtered["sql"]
+    assert captured_filtered["params"] == (21472, 20353, 20261213, 20261220, [43959, 43399], 16)
+
+    captured_cov = _stub_query(
+        monkeypatch,
+        [
+            {
+                "date_key": 20261215,
+                "line_key": 43959,
+                "operator_key": 16,
+                "stop_coverage_pct": Decimal("40.0"),
+            }
+        ],
+    )
+    cov_rows = data.fetch_line_coverage(20261213, 20261220, [43959, 43399])
+    assert len(cov_rows) == 1
+    assert "dwh.agg_stop_daily" in captured_cov["sql"]
+    assert captured_cov["params"] == (20261213, 20261220, [43959, 43399])
+    assert data.fetch_line_coverage(20261213, 20261220, []) == []
+
+
+def test_fetch_weather_hours_archive_forecast_and_missing_table(monkeypatch):
+    start_utc = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
+    end_utc = datetime(2026, 12, 15, 23, 0, tzinfo=timezone.utc)
+    hour_utc = datetime(2026, 12, 15, 6, 0, tzinfo=timezone.utc)
+
+    captured = _stub_query(
+        monkeypatch,
+        [
+            {
+                "hour_start_utc": hour_utc,
+                "precipitation_mm": Decimal("0.7"),
+                "source_kind": "archive",
+            }
+        ],
+    )
+    archive = data.fetch_weather_hours(21472, start_utc, end_utc, source_kind="archive")
+    assert archive is not None and hour_utc in archive
+    assert "dwh.weather_hour" in captured["sql"]
+    assert captured["params"] == (21472, start_utc, end_utc)
+
+    decision_at = datetime(2026, 12, 15, 5, 30, tzinfo=timezone.utc)
+    captured_fc = _stub_query(monkeypatch, [])
+    fc = data.fetch_weather_hours(
+        21472, start_utc, end_utc, source_kind="forecast", decision_at=decision_at, max_age_min=120
+    )
+    assert fc == {}
+    assert "make_interval(mins => %s)" in captured_fc["sql"]
+    assert captured_fc["params"] == (
+        21472,
+        start_utc,
+        end_utc,
+        decision_at,
+        decision_at,
+        120,
+        decision_at,
+    )
+
+    with pytest.raises(ValueError):
+        data.fetch_weather_hours(21472, start_utc, end_utc, source_kind="forecast")
+
+    def raise_missing_table(_sql, _params=None):
+        raise psycopg2.errors.UndefinedTable('relation "dwh.weather_hour" does not exist')
+
+    monkeypatch.setattr(data, "query_rows", raise_missing_table)
+    assert data.fetch_weather_hours(21472, start_utc, end_utc) is None
+
+
+def test_latest_completed_date_and_line_history_queries(monkeypatch):
+    captured = _stub_query(monkeypatch, [{"latest_date": date(2026, 12, 20)}])
+    latest = data.fetch_latest_completed_service_date(today_il=date(2026, 12, 27))
+    assert latest == date(2026, 12, 20)
+    assert captured["params"] == (date(2026, 12, 27),)
+
+    _stub_query(monkeypatch, [{"latest_date": None}])
+    assert data.fetch_latest_completed_service_date(today_il=date(2026, 12, 27)) is None
+
+    captured_lines = _stub_query(
+        monkeypatch, [{"line_key": 43959, "operator_key": 16, "line_number": "71"}]
+    )
+    assert len(data.search_lines("71")) == 1
+    assert captured_lines["params"] == ("71", 20)
+    assert data.search_lines("   ") == []
+
+    captured_hist = _stub_query(
+        monkeypatch,
+        [{"planned": 10, "matched": 8, "service_days": 2, "duration_minutes": [95.5, 103.9]}],
+    )
+    hist = data.fetch_line_history(
+        43959, 16, date(2026, 12, 13), date(2026, 12, 20), weekday_num=1, departure_hour=8
+    )
+    assert hist["planned"] == 10
+    assert "percentile_cont(ARRAY[0.50, 0.90])" in captured_hist["sql"]
+    assert captured_hist["params"] == (43959, 16, date(2026, 12, 13), date(2026, 12, 20), 1, 8)

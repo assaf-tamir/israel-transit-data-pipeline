@@ -20,3 +20,6 @@ SQL
 
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname transit_dwh \
      -f /docker-entrypoint-initdb.d/sql/dwh_schema.sql
+
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname transit_dwh \
+     -f /docker-entrypoint-initdb.d/sql/weather.sql

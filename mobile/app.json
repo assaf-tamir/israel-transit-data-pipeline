@@ -1,0 +1,30 @@
+{
+  "expo": {
+    "name": "Transit Compare",
+    "slug": "transit-compare",
+    "version": "1.0.0",
+    "scheme": "transit-compare",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#0f766e"
+      }
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-asset",
+      "expo-font"
+    ],
+    "extra": {
+      "supportsRTL": true
+    }
+  }
+}
