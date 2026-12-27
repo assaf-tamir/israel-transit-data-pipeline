@@ -1,9 +1,12 @@
-"""Ships Python log records to Elasticsearch (bonus 8: pipeline logs in Kibana).
+"""Ships Python log records to Elasticsearch so pipeline logs appear in Kibana.
 
-Records are buffered and sent with the Bulk API from a background thread every few
-seconds, so logging never blocks the pipeline. If Elasticsearch is unreachable the batch
-is dropped and a single line goes to stderr - log shipping must never break the process
-it observes, and must not log through `logging` itself (that would recurse).
+How it works step by step:
+  1. Application code calls `logging.info(...)`, which puts a formatted dict into an in-memory list.
+  2. A background thread wakes up every 5 seconds and flushes the list in one NDJSON Bulk POST.
+  3. If Elasticsearch is unreachable, the batch is dropped and a single warning goes to stderr.
+
+Log shipping must never slow down or crash the service it monitors, and must never log its own
+errors through Python's `logging` module (that would trigger infinite recursion).
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ MAX_BUFFER = 5000
 
 
 class ElasticsearchLogHandler(logging.Handler):
+    """Non-blocking Python logging handler that batches logs into Elasticsearch."""
+
     def __init__(self, es_url: str, index: str, service: str) -> None:
         super().__init__()
         self.es_url = es_url.rstrip("/")
@@ -54,8 +59,10 @@ class ElasticsearchLogHandler(logging.Handler):
         except Exception:
             self.handleError(record)
             return
+
         with self._lock:
-            if len(self._buffer) < MAX_BUFFER:  # bounded: never grow memory without limit
+            # Cap the buffer so a prolonged ES outage cannot grow memory forever.
+            if len(self._buffer) < MAX_BUFFER:
                 self._buffer.append(doc)
 
     def flush(self) -> None:
@@ -63,21 +70,30 @@ class ElasticsearchLogHandler(logging.Handler):
             batch, self._buffer = self._buffer, []
         if not batch:
             return
-        lines = []
-        for doc in batch:
-            lines.append(json.dumps({"index": {"_index": self.index}}))
-            lines.append(json.dumps(doc, ensure_ascii=False))
+
+        lines = [
+            line
+            for doc in batch
+            for line in (
+                json.dumps({"index": {"_index": self.index}}),
+                json.dumps(doc, ensure_ascii=False),
+            )
+        ]
+        # Elasticsearch Bulk API requires a trailing newline.
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
         try:
-            requests.post(
+            response = requests.post(
                 f"{self.es_url}/_bulk",
-                data=("\n".join(lines) + "\n").encode("utf-8"),
+                data=payload,
                 headers={"Content-Type": "application/x-ndjson"},
                 timeout=10,
-            ).raise_for_status()
-        except requests.RequestException as exc:
+            )
+            response.raise_for_status()
+        except requests.RequestException as error:
             if not self._warned:
                 print(
-                    f"[es-log-shipper] dropping logs, Elasticsearch error: {exc}", file=sys.stderr
+                    f"[es-log-shipper] dropping logs, Elasticsearch error: {error}",
+                    file=sys.stderr,
                 )
                 self._warned = True
 

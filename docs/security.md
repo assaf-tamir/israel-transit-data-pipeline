@@ -55,6 +55,6 @@ Unauthorized
 To repeat, for example:
 
 ```shell
-docker exec -e PGPASSWORD=analyst_dev_password poc-postgres \
+docker exec -e PGPASSWORD=analyst_dev_password transit-postgres \
   psql -h 127.0.0.1 -U analyst_ro -d transit_dwh -c "DELETE FROM dwh.fact_ride"
 ```

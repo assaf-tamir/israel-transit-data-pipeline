@@ -1,37 +1,105 @@
-"""Streamlit dashboard for Israel Public Transit: Planned (GTFS) vs. Actual (SIRI)."""
+"""Streamlit dashboard for Israel Public Transit: Planned (GTFS) vs. Actual (SIRI).
+
+Provides sidebar filters, daily KPI tiles, five analytical tabs (operators/lines, stop delays,
+multi-day trends, hourly breakdown, live GPS + Spark Streaming), and `?focus=1` single-view
+embed mode. Self-contained (no imports from `common/`).
+"""
 
 from __future__ import annotations
 
 from datetime import date
-from typing import Any
 
 import altair as alt
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
 
-from dashboard.data import (
-    STOP_COVERAGE_MIN_RATIO,
-    fetch_available_dates,
-    fetch_daily_kpis,
-    fetch_daily_trends,
-    fetch_hourly_breakdown,
-    fetch_live_buses,
-    fetch_live_line_speeds,
-    fetch_operator_ranking,
-    fetch_stop_delays,
-    fetch_worst_lines,
-    prepare_stop_map_rows,
-    summarize_weekday_vs_weekend,
-)
+from dashboard import data
 
 ALL_OPERATORS = "כל המפעילים"
 ALL_LINES = "כל הקווים"
+TAB_LABELS = {
+    "operators": "📊 מפעילים וקווים בעייתיים",
+    "stops": "🚏 איחורים ברמת התחנה",
+    "trends": "📈 מגמות רב-יומיות",
+    "hourly": "⏰ פילוח שעתי",
+    "live": "🗺️ מפה חיה ו-Spark Streaming",
+}
+WEEKDAYS = ("שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת", "ראשון")
+TABLE_LABELS = {
+    "period_type": "סוג יום",
+    "days": "ימים",
+    "avg_daily_planned": "ממוצע נסיעות ליום",
+    "date_str": "תאריך",
+    "day_name": "יום",
+    "day_type": "סוג יום",
+    "hour": "שעה",
+    "analyzed_lines": "קווים",
+    "planned_rides": "מתוכננות",
+    "executed_rides": "בוצעו",
+    "missed_rides": "חסרות",
+    "missed_pct": "נסיעות חסרות (%)",
+    "avg_duration_delta_min": "חריגת משך (דק׳)",
+    "stop_coverage_pct": "כיסוי תחנות (%)",
+    "avg_stop_delay_min": "איחור תחנות (דק׳)",
+    "stop_on_time_pct": "תחנות בזמן (%)",
+    "stop_code": "מק״ט תחנה",
+    "stop_name": "שם תחנה",
+    "city": "עיר",
+    "valid_delay_stops": "תצפיות",
+    "avg_delay_min": "איחור ממוצע (דק׳)",
+    "p90_delay_min": "איחור באחוזון 90 (דק׳)",
+    "on_time_pct": "בזמן (%)",
+    "late_5m_pct": "איחור מעל 5 דק׳ (%)",
+    "route_name": "מסלול",
+    "timestamp": "תחילת חלון",
+    "window_end": "סוף חלון",
+    "line_ref": "מזהה קו",
+    "line_number": "מספר קו",
+    "operator_name": "מפעיל",
+    "pings": "דיווחים",
+    "avg_speed_kmh": "מהירות ממוצעת (קמ״ש)",
+    "stopped_pct": "דיווחים בעצירה (%)",
+    "location": "מיקום ממוצע",
+}
+TABLE_FORMATS = {
+    "hour": "%02d:00",
+    "missed_pct": "%.2f%%",
+    "avg_duration_delta_min": "%.1f",
+    "avg_stop_delay_min": "%.1f",
+    "stop_coverage_pct": "%.1f%%",
+    "stop_on_time_pct": "%.1f%%",
+    "avg_delay_min": "%.1f",
+    "p90_delay_min": "%.1f",
+    "on_time_pct": "%.1f%%",
+    "late_5m_pct": "%.1f%%",
+    "avg_speed_kmh": "%.1f",
+    "stopped_pct": "%.1f%%",
+}
+NUMERIC_COLS = (TABLE_FORMATS.keys() - {"hour"}) | {"lat", "lon"}
+DAILY_TABLE_COLS = [
+    "date_str",
+    "day_name",
+    "day_type",
+    "analyzed_lines",
+    "planned_rides",
+    "executed_rides",
+    "missed_rides",
+    "missed_pct",
+    "avg_duration_delta_min",
+    "stop_coverage_pct",
+    "avg_stop_delay_min",
+    "stop_on_time_pct",
+]
 
+# Hebrew UI needs RTL layout on text containers and sidebar, while charts, maps, DataFrames, and
+# report tables stay LTR so axes, coordinates, and numeric columns render without visual inversion.
 RTL_CSS = """
 <style>
 [data-testid="stAppViewContainer"],
-[data-testid="stSidebar"] {
+[data-testid="stSidebar"],
+[data-testid="stHeading"],
+[data-testid="stMarkdown"] [data-testid="stMarkdownContainer"] {
     direction: rtl;
     text-align: right;
 }
@@ -43,191 +111,291 @@ RTL_CSS = """
 [data-testid="stMetricDelta"] > div {
     justify-content: flex-start;
 }
+[class*="st-key-report_"] table {
+    direction: ltr;
+}
+[class*="st-key-report_"] :is(th, td) {
+    text-align: center !important;
+    vertical-align: middle;
+    padding: 0.5rem 0.3rem;
+}
+.st-key-report_line_speeds td:nth-child(-n+2) p,
+.st-key-report_daily td:first-child p {
+    white-space: nowrap;
+}
+[class*="st-key-report_"] th {
+    direction: rtl;
+    font-weight: 600;
+}
+[class*="st-key-report_"] td p {
+    unicode-bidi: plaintext;
+}
+.st-key-report_lines td:nth-child(3) {
+    max-width: 28rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
 </style>
 """
 
 st.set_page_config(
-    page_title="Israel Transit Monitor | GTFS vs SIRI",
-    page_icon="🚌",
-    layout="wide",
+    page_title="Israel Transit Monitor | GTFS vs SIRI", page_icon="🚌", layout="wide"
 )
 
+# -- Cached Data Loaders (60s TTL for Postgres DWH, 15s TTL for live ES) --
 
-@st.cache_data(ttl=60)
-def load_daily_trends(operator: str | None) -> pd.DataFrame:
-    df = pd.DataFrame(fetch_daily_trends(operator))
-    if df.empty:
-        return df
-    df["date_str"] = df["full_date"].astype(str)
-    df["day_type"] = df["is_weekend"].map({True: "סוף שבוע", False: "יום חול"})
-    for col in (
-        "missed_pct",
-        "avg_duration_delta_min",
-        "avg_stop_delay_min",
-        "stop_on_time_pct",
-        "stop_coverage_pct",
-    ):
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+_DWH_QUERIES = {
+    "operators": data.fetch_operator_ranking,
+    "worst_lines": data.fetch_worst_lines,
+    "hourly": data.fetch_hourly_breakdown,
+    "stop_delays": data.fetch_stop_delays,
+}
+
+
+def _to_numeric(df: pd.DataFrame) -> pd.DataFrame:
+    """Convert Postgres Decimal/string numeric columns present in `df` to floats."""
+    for col in NUMERIC_COLS.intersection(df.columns):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     return df
 
 
 @st.cache_data(ttl=60)
 def load_dates() -> list[date]:
-    return fetch_available_dates()
+    return data.fetch_available_dates()
 
 
 @st.cache_data(ttl=60)
-def load_kpis(service_date: date, operator: str | None) -> dict[str, Any]:
-    return fetch_daily_kpis(service_date, operator)
+def load_kpis(service_date: date, operator: str | None) -> dict:
+    return data.fetch_daily_kpis(service_date, operator)
 
 
 @st.cache_data(ttl=60)
-def load_operators(service_date: date) -> pd.DataFrame:
-    df = pd.DataFrame(fetch_operator_ranking(service_date))
-    for col in ("missed_pct", "avg_duration_delta_min"):
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df
+def load_dwh_table(name: str, *args) -> pd.DataFrame:
+    return _to_numeric(pd.DataFrame(_DWH_QUERIES[name](*args)))
 
 
 @st.cache_data(ttl=60)
-def load_worst_lines(service_date: date, operator: str | None, limit: int) -> pd.DataFrame:
-    df = pd.DataFrame(fetch_worst_lines(service_date, operator, limit))
-    for col in ("missed_pct", "avg_duration_delta_min", "avg_speed_kmh"):
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df
-
-
-@st.cache_data(ttl=60)
-def load_hourly(service_date: date, operator: str | None) -> pd.DataFrame:
-    df = pd.DataFrame(fetch_hourly_breakdown(service_date, operator))
-    for col in ("missed_pct", "avg_duration_delta_min"):
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df
+def load_daily_trends(operator: str | None) -> pd.DataFrame:
+    df = pd.DataFrame(data.fetch_daily_trends(operator))
+    if df.empty:
+        return df
+    df["date_str"] = df["full_date"].astype(str)
+    df["day_name"] = df["full_date"].map(lambda day: WEEKDAYS[day.weekday()])
+    df["day_type"] = df["is_weekend"].map({True: "סוף שבוע", False: "יום חול"})
+    return _to_numeric(df)
 
 
 @st.cache_data(ttl=15)
 def load_live_buses(operator: str | None) -> pd.DataFrame:
-    return pd.DataFrame(fetch_live_buses(limit=500, operator_name=operator))
+    return pd.DataFrame(data.fetch_live_buses(limit=500, operator_name=operator))
 
 
 @st.cache_data(ttl=15)
 def load_live_speeds() -> pd.DataFrame:
-    return pd.DataFrame(fetch_live_line_speeds(limit=50))
-
-
-@st.cache_data(ttl=60)
-def load_stop_delays(service_date: date, operator: str | None) -> pd.DataFrame:
-    df = pd.DataFrame(fetch_stop_delays(service_date, operator))
-    numeric_cols = (
-        "lat",
-        "lon",
-        "avg_delay_min",
-        "p90_delay_min",
-        "on_time_pct",
-        "late_5m_pct",
-    )
-    for col in numeric_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = pd.DataFrame(data.fetch_live_line_speeds(limit=50))
+    if "location" in df:
+        df["location"] = df["location"].map(data.line_location_url)
     return df
 
 
-def render_kpis(kpis: dict[str, Any]) -> None:
+# -- Shared UI, Table, Chart & Map Components --
+
+
+def _format_minutes(value: float | None) -> str:
+    """Keep the minus sign on the left of negative values in Hebrew text."""
+    return f"\u200e{float(value):.1f}\u200e דק'" if value is not None else "N/A"
+
+
+def _metric_row(*items) -> None:
+    """Render a row of metric tiles; each item is `(label, value[, delta, delta_color])`."""
+    for col, (label, value, *extra) in zip(st.columns(len(items)), items, strict=True):
+        if extra:
+            col.metric(label, value, delta=extra[0], delta_color=extra[1])
+        else:
+            col.metric(label, value)
+
+
+def render_kpis(kpis: dict) -> None:
+    """Render the 4 top-level daily KPI tiles."""
     planned = int(kpis.get("planned_rides") or 0)
     executed = int(kpis.get("executed_rides") or 0)
     missed = int(kpis.get("missed_rides") or 0)
     missed_pct = float(kpis.get("missed_pct") or 0.0)
-    delta_min = kpis.get("avg_duration_delta_min")
-    delta_str = f"\u200e{float(delta_min):+.1f}\u200e דק'" if delta_min is not None else "N/A"
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("נסיעות מתוכננות (GTFS)", f"{planned:,}")
-    c2.metric("נסיעות שבוצעו (SIRI)", f"{executed:,}")
-    c3.metric("נסיעות חסרות", f"{missed:,}", delta=f"{missed_pct:.2f}%", delta_color="inverse")
-    c4.metric("חריגת משך נסיעה ממוצעת", delta_str)
+    _metric_row(
+        ("נסיעות מתוכננות (GTFS)", f"{planned:,}"),
+        ("נסיעות שבוצעו (SIRI)", f"{executed:,}"),
+        ("נסיעות חסרות", f"{missed:,}", f"{missed_pct:.2f}%", "inverse"),
+        ("חריגת משך נסיעה ממוצעת", _format_minutes(kpis.get("avg_duration_delta_min"))),
+    )
 
 
-def render_operators_and_lines(
-    ops_df: pd.DataFrame,
-    worst_df: pd.DataFrame,
+@st.dialog("מיון, חיפוש והורדה", width="large")
+def show_table_tools(df: pd.DataFrame) -> None:
+    """Open an interactive sortable/searchable/exportable DataFrame dialog for a report table."""
+    column_config = {
+        TABLE_LABELS[field]: st.column_config.NumberColumn(format=fmt)
+        for field, fmt in TABLE_FORMATS.items()
+        if field in df
+    }
+    if "location" in df:
+        column_config[TABLE_LABELS["location"]] = st.column_config.LinkColumn(
+            help="קו רוחב וקו אורך ממוצעים בחמש הדקות האלה. לחצו לפתיחה במפות Google.",
+            display_text=r".*query=(.*)",
+            width="medium",
+        )
+    st.dataframe(df.rename(columns=TABLE_LABELS), hide_index=True, column_config=column_config)
+
+
+def format_table_cell(field: str, value) -> str:
+    """Format a single report table cell for clean RTL/Hebrew static display."""
+    if pd.isna(value):
+        return "—"
+    if field == "location":
+        return f"[{value.partition('query=')[2]}]({value})"
+    if field == "route_name":
+        return str(value).replace("<->", " ↔ ")
+    if field in TABLE_FORMATS:
+        return TABLE_FORMATS[field] % value
+    return str(value)
+
+
+def render_report_table(df: pd.DataFrame, *, key: str) -> None:
+    """Center the report headers while keeping typed values for sorting and export."""
+    table = {
+        TABLE_LABELS.get(field, field): [format_table_cell(field, value) for value in column]
+        for field, column in df.items()
+    }
+    with st.container(key=f"report_{key}"):
+        st.table(table, hide_index=True, height=400 if len(df) > 10 else "content")
+        if st.button("מיון, חיפוש והורדה", icon=":material/table_view:", key=f"tools_{key}"):
+            show_table_tools(df)
+
+
+def _tooltips(fields: str) -> list[alt.Tooltip]:
+    """Build Altair tooltips using Hebrew titles and formats from `TABLE_LABELS`/`TABLE_FORMATS`."""
+    items = []
+    for spec in fields.split():
+        field, _, kind = spec.partition(":")
+        fmt = TABLE_FORMATS[field].strip("%") if field in TABLE_FORMATS else ","
+        kwargs = {"format": fmt} if kind == "Q" else {}
+        items.append(alt.Tooltip(spec, title=TABLE_LABELS.get(field, field), **kwargs))
+    return items
+
+
+def _bar_chart(
+    df: pd.DataFrame,
+    x: tuple[str, str],
+    y: tuple[str, str],
+    tooltips: str,
+    *,
+    height: int,
+    label_limit: int = 200,
 ) -> None:
+    """Render a horizontal red-gradient Altair bar chart sorted descending by `x`."""
+    x_field, x_title = x
+    y_field, y_title = y
+    chart = (
+        alt.Chart(df)
+        .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
+        .encode(
+            x=alt.X(x_field, title=x_title),
+            y=alt.Y(y_field, sort="-x", title=y_title, axis=alt.Axis(labelLimit=label_limit)),
+            color=alt.Color(x_field, scale=alt.Scale(scheme="reds"), legend=None),
+            tooltip=_tooltips(tooltips),
+        )
+        .properties(height=height)
+    )
+    st.altair_chart(chart, width="stretch")
+
+
+def _series_chart(
+    df: pd.DataFrame,
+    x: tuple[str, str],
+    y: tuple[str, str],
+    tooltips: str,
+    *,
+    kind: str = "line",
+    color: str | alt.Color = "#ef4444",
+    height: int = 300,
+    point_size: int | None = None,
+) -> None:
+    """Render an Altair bar or line chart over an ordinal time/category axis."""
+    x_field, x_title = x
+    y_field, y_title = y
+    base = alt.Chart(df)
+    if kind == "bar":
+        mark_kwargs = (
+            {"cornerRadiusTopLeft": 4, "cornerRadiusTopRight": 4}
+            if isinstance(color, alt.Color)
+            else {"color": color}
+        )
+        chart = base.mark_bar(**mark_kwargs)
+    else:
+        point = alt.OverlayMarkDef(size=point_size) if point_size else True
+        chart = base.mark_line(point=point, color=color)
+
+    enc = {
+        "x": alt.X(x_field, title=x_title),
+        "y": alt.Y(y_field, title=y_title),
+        "tooltip": _tooltips(tooltips),
+    }
+    if isinstance(color, alt.Color):
+        enc["color"] = color
+    st.altair_chart(chart.encode(**enc).properties(height=height), width="stretch")
+
+
+def _render_map(
+    df: pd.DataFrame, *, zoom: float, tooltip_html: str, description: str, **layer_options
+) -> None:
+    """Center the map on the visible points and show their details in Hebrew."""
+    layer = pdk.Layer(
+        "ScatterplotLayer",
+        data=df,
+        get_position="[lon, lat]",
+        get_fill_color="color",
+        pickable=True,
+        **layer_options,
+    )
+    view = pdk.ViewState(
+        latitude=float(df["lat"].mean()), longitude=float(df["lon"].mean()), zoom=zoom
+    )
+    tooltip = {
+        "html": f"<div dir='rtl'>{tooltip_html}</div>",
+        "style": {"backgroundColor": "#1e293b", "color": "white"},
+    }
+    st.pydeck_chart(
+        pdk.Deck(layers=[layer], initial_view_state=view, tooltip=tooltip), alt=description
+    )
+
+
+# -- Tab Views --
+
+
+def render_operators_and_lines(ops_df: pd.DataFrame, worst_df: pd.DataFrame) -> None:
+    """Render operator missed-ride ranking and the worst-performing lines table."""
     st.subheader("דירוג מפעילים לפי אחוז נסיעות חסרות")
     if ops_df.empty:
         st.info("אין נתוני מפעילים לתאריך זה.")
     else:
-        chart = (
-            alt.Chart(ops_df)
-            .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-            .encode(
-                x=alt.X("missed_pct:Q", title="אחוז נסיעות חסרות (%)"),
-                y=alt.Y(
-                    "operator_name:N",
-                    sort="-x",
-                    title="מפעיל",
-                    axis=alt.Axis(labelLimit=200),
-                ),
-                color=alt.Color(
-                    "missed_pct:Q",
-                    scale=alt.Scale(scheme="reds"),
-                    legend=None,
-                ),
-                tooltip=[
-                    alt.Tooltip("operator_name:N", title="מפעיל"),
-                    alt.Tooltip("planned_rides:Q", title="מתוכננות", format=","),
-                    alt.Tooltip("missed_rides:Q", title="חסרות", format=","),
-                    alt.Tooltip("missed_pct:Q", title="% חסרות", format=".2f"),
-                    alt.Tooltip("avg_duration_delta_min:Q", title="חריגת משך (דק')", format=".1f"),
-                ],
-            )
-            .properties(height=max(260, len(ops_df) * 34))
-        )
-        st.altair_chart(chart, use_container_width=True)
-        st.dataframe(
+        _bar_chart(
             ops_df,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "operator_name": st.column_config.TextColumn("מפעיל"),
-                "planned_rides": st.column_config.NumberColumn("נסיעות מתוכננות", format="%d"),
-                "missed_rides": st.column_config.NumberColumn("נסיעות חסרות", format="%d"),
-                "missed_pct": st.column_config.NumberColumn("אחוז חסרות (%)", format="%.2f%%"),
-                "avg_duration_delta_min": st.column_config.NumberColumn(
-                    "חריגת משך ממוצעת (דק')", format="%.1f"
-                ),
-            },
+            ("missed_pct:Q", "אחוז נסיעות חסרות (%)"),
+            ("operator_name:N", "מפעיל"),
+            "operator_name:N planned_rides:Q missed_rides:Q missed_pct:Q avg_duration_delta_min:Q",
+            height=max(260, len(ops_df) * 34),
         )
+        render_report_table(ops_df, key="operators")
 
     st.divider()
     st.subheader("הקווים הבעייתיים ביותר (לפחות 5 נסיעות מתוכננות)")
     if worst_df.empty:
         st.info("אין קווים העומדים בסף הסינון לתאריך זה.")
     else:
-        st.dataframe(
-            worst_df,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "operator_name": st.column_config.TextColumn("מפעיל"),
-                "line_number": st.column_config.TextColumn("קו"),
-                "route_name": st.column_config.TextColumn("מסלול"),
-                "planned_rides": st.column_config.NumberColumn("מתוכננות", format="%d"),
-                "missed_rides": st.column_config.NumberColumn("חסרות", format="%d"),
-                "missed_pct": st.column_config.NumberColumn("% חסרות", format="%.2f%%"),
-                "avg_duration_delta_min": st.column_config.NumberColumn(
-                    "חריגת משך (דק')", format="%.1f"
-                ),
-                "avg_speed_kmh": st.column_config.NumberColumn(
-                    "מהירות ממוצעת (קמ״ש)", format="%.1f"
-                ),
-            },
-        )
+        render_report_table(worst_df, key="lines")
 
 
 def render_hourly(hourly_df: pd.DataFrame) -> None:
+    """Render hourly missed-ride % bar chart, duration delta line chart, and summary table."""
     st.subheader("פילוח שעתי — נסיעות חסרות וחריגת משך נסיעה")
     if hourly_df.empty:
         st.info("אין נתונים שעתיים לתאריך זה.")
@@ -235,147 +403,106 @@ def render_hourly(hourly_df: pd.DataFrame) -> None:
 
     col_left, col_right = st.columns(2)
     with col_left:
-        missed_chart = (
-            alt.Chart(hourly_df)
-            .mark_bar(color="#ef4444")
-            .encode(
-                x=alt.X("hour:O", title="שעת יציאה מתוכננת (שעון ישראל)"),
-                y=alt.Y("missed_pct:Q", title="אחוז נסיעות חסרות (%)"),
-                tooltip=[
-                    alt.Tooltip("hour:O", title="שעה"),
-                    alt.Tooltip("planned_rides:Q", title="מתוכננות"),
-                    alt.Tooltip("missed_rides:Q", title="חסרות"),
-                    alt.Tooltip("missed_pct:Q", title="% חסרות", format=".2f"),
-                ],
-            )
-            .properties(height=320, title="אחוז אי-ביצוע לפי שעה")
+        st.markdown("**אחוז אי-ביצוע לפי שעה**")
+        _series_chart(
+            hourly_df,
+            ("hour:O", "שעת יציאה מתוכננת (שעון ישראל)"),
+            ("missed_pct:Q", "אחוז נסיעות חסרות (%)"),
+            "hour:O planned_rides:Q missed_rides:Q missed_pct:Q",
+            kind="bar",
+            height=320,
         )
-        st.altair_chart(missed_chart, use_container_width=True)
-
     with col_right:
-        delta_chart = (
-            alt.Chart(hourly_df.dropna(subset=["avg_duration_delta_min"]))
-            .mark_line(point=True, color="#2563eb")
-            .encode(
-                x=alt.X("hour:O", title="שעת יציאה מתוכננת (שעון ישראל)"),
-                y=alt.Y("avg_duration_delta_min:Q", title="חריגת משך ממוצעת (דקות)"),
-                tooltip=[
-                    alt.Tooltip("hour:O", title="שעה"),
-                    alt.Tooltip("avg_duration_delta_min:Q", title="חריגה (דק')", format=".1f"),
-                ],
-            )
-            .properties(height=320, title="חריגת משך נסיעה ממוצעת (בפועל פחות תכנון)")
+        st.markdown("**חריגת משך נסיעה ממוצעת (בפועל פחות תכנון)**")
+        _series_chart(
+            hourly_df.dropna(subset=["avg_duration_delta_min"]),
+            ("hour:O", "שעת יציאה מתוכננת (שעון ישראל)"),
+            ("avg_duration_delta_min:Q", "חריגת משך ממוצעת (דקות)"),
+            "hour:O avg_duration_delta_min:Q",
+            color="#2563eb",
+            height=320,
         )
-        st.altair_chart(delta_chart, use_container_width=True)
-
-    st.dataframe(
-        hourly_df,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "hour": st.column_config.NumberColumn("שעה", format="%02d:00"),
-            "planned_rides": st.column_config.NumberColumn("מתוכננות", format="%d"),
-            "missed_rides": st.column_config.NumberColumn("חסרות", format="%d"),
-            "missed_pct": st.column_config.NumberColumn("% חסרות", format="%.2f%%"),
-            "avg_duration_delta_min": st.column_config.NumberColumn(
-                "חריגת משך ממוצעת (דק')", format="%.1f"
-            ),
-        },
-    )
+    render_report_table(hourly_df, key="hourly")
 
 
 def render_live_tab(operator: str | None) -> None:
-    st.subheader("מפת אוטובוסים חיה (Elasticsearch — poc-transit-buses)")
+    """Render the live bus GPS map and 5-minute Spark Streaming line speed table."""
+    st.subheader("מפת אוטובוסים חיה")
     buses_df = load_live_buses(operator)
     if buses_df.empty:
         st.warning("לא נמצאו נקודות GPS חיות ב-Elasticsearch. ודא ש-bus-producer ו-es-sink רצים.")
     else:
         status_counts = buses_df["traffic_status"].value_counts()
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("אוטובוסים ייחודיים במפה", f"{len(buses_df):,}")
-        m2.metric("זורם (FLOWING)", int(status_counts.get("FLOWING", 0)))
-        m3.metric("עמוס (CONGESTED)", int(status_counts.get("CONGESTED", 0)))
-        m4.metric("עומד (STOPPED)", int(status_counts.get("STOPPED", 0)))
-
-        layer = pdk.Layer(
-            "ScatterplotLayer",
-            data=buses_df,
-            get_position="[lon, lat]",
-            get_fill_color="color",
+        _metric_row(
+            ("אוטובוסים ייחודיים במפה", f"{len(buses_df):,}"),
+            ("זורם", int(status_counts.get("FLOWING", 0))),
+            ("עמוס", int(status_counts.get("CONGESTED", 0))),
+            ("עומד", int(status_counts.get("STOPPED", 0))),
+        )
+        _render_map(
+            buses_df,
+            zoom=8.5,
+            description="מיקומי אוטובוסים לפי מצב התנועה",
             get_radius=250,
             radius_min_pixels=5,
             radius_max_pixels=14,
-            pickable=True,
-        )
-        view_state = pdk.ViewState(
-            latitude=float(buses_df["lat"].mean()),
-            longitude=float(buses_df["lon"].mean()),
-            zoom=8.5,
-        )
-        tooltip = {
-            "html": (
-                "<div dir='rtl'>"
-                "<b>מפעיל:</b> {operator_name}<br/>"
-                "<b>קו:</b> {line_number}<br/>"
+            tooltip_html=(
+                "<b>מפעיל:</b> {operator_name}<br/><b>קו:</b> {line_number}<br/>"
                 '<b>מהירות:</b> {velocity_kmh} קמ"ש ({traffic_status})<br/>'
                 "<b>מסלול:</b> {route_name}"
-                "</div>"
             ),
-            "style": {"backgroundColor": "#1e293b", "color": "white"},
-        }
-        st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view_state, tooltip=tooltip))
+        )
 
     st.divider()
-    st.subheader("מדדי מהירות בחלונות 5 דקות (Spark Structured Streaming)")
+    st.subheader("מדדי מהירות בחלונות של 5 דקות")
     speeds_df = load_live_speeds()
     if speeds_df.empty:
-        st.info("עדיין אין חלונות 5 דקות ב-poc-transit-line-speed.")
+        st.info(f"עדיין אין חלונות 5 דקות ב-{data.LINE_SPEED_INDEX}.")
     else:
-        st.dataframe(speeds_df, use_container_width=True, hide_index=True)
+        render_report_table(speeds_df, key="line_speeds")
 
 
 def render_stop_delays(stops_df: pd.DataFrame, top_n: int) -> None:
-    st.subheader("איחורי הגעה ברמת התחנה (dwh.v_stop_delays)")
+    """Render stop-level arrival delay KPIs, map, top-stops bar chart, and detail table."""
+    st.subheader("איחורי הגעה ברמת התחנה")
     if stops_df.empty:
         st.info("אין נתוני איחור תחנות לתאריך או למפעיל שנבחרו (סף מינימום: 5 תצפיות GPS לתחנה).")
         return
 
     line_options = [ALL_LINES, *sorted(stops_df["line_number"].dropna().astype(str).unique())]
-    selected_line = st.selectbox("סינון לפי קו (אופציונלי)", line_options, index=0)
+    requested_line = st.query_params.get("line")
+    selected_line = st.selectbox(
+        "סינון לפי קו (אופציונלי)",
+        line_options,
+        index=line_options.index(requested_line) if requested_line in line_options else 0,
+    )
     filtered = (
         stops_df
         if selected_line == ALL_LINES
         else stops_df[stops_df["line_number"].astype(str) == selected_line]
     )
 
-    weights = filtered["valid_delay_stops"].fillna(0)
-    total_obs = int(weights.sum())
-    if total_obs > 0:
-        avg_delay = float((filtered["avg_delay_min"].fillna(0) * weights).sum() / total_obs)
-        avg_p90 = float((filtered["p90_delay_min"].fillna(0) * weights).sum() / total_obs)
-        avg_otp = float((filtered["on_time_pct"].fillna(0) * weights).sum() / total_obs)
-    else:
-        avg_delay, avg_p90, avg_otp = 0.0, 0.0, 0.0
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("תחנות מנותחות (קו × תחנה)", f"{len(filtered):,}")
-    m2.metric("איחור הגעה ממוצע", f"\u200e{avg_delay:+.1f}\u200e דק'")
-    m3.metric("איחור P90 ממוצע", f"\u200e{avg_p90:+.1f}\u200e דק'")
-    m4.metric("עמידה בזמנים (עד 5 דק')", f"{avg_otp:.1f}%")
+    records = filtered.to_dict(orient="records")
+    avg_delay = data.weighted_mean(records, "avg_delay_min", "valid_delay_stops") or 0.0
+    avg_p90 = data.weighted_mean(records, "p90_delay_min", "valid_delay_stops") or 0.0
+    avg_otp = data.weighted_mean(records, "on_time_pct", "valid_delay_stops") or 0.0
+    _metric_row(
+        ("תחנות מנותחות (קו × תחנה)", f"{len(filtered):,}"),
+        ("איחור הגעה ממוצע", _format_minutes(avg_delay)),
+        ("איחור P90 ממוצע", _format_minutes(avg_p90)),
+        ("עמידה בזמנים (עד 5 דק')", f"{avg_otp:.1f}%"),
+    )
 
     st.caption(
         "מקרא צבעים במפה: 🟢 עד 5 דק' (בזמן) · "
         "🟠 5–15 דק' (איחור בינוני) · 🔴 מעל 15 דק' (איחור חמור)"
     )
-
-    map_rows = prepare_stop_map_rows(filtered.to_dict(orient="records"))
+    map_rows = data.prepare_stop_map_rows(records)
     if map_rows:
-        map_df = pd.DataFrame(map_rows)
-        layer = pdk.Layer(
-            "ScatterplotLayer",
-            data=map_df,
-            get_position="[lon, lat]",
-            get_fill_color="color",
+        _render_map(
+            pd.DataFrame(map_rows),
+            zoom=10.0,
+            description="תחנות לפי איחור ההגעה הממוצע",
             get_radius="radius",
             radius_min_pixels=6,
             radius_max_pixels=18,
@@ -383,128 +510,57 @@ def render_stop_delays(stops_df: pd.DataFrame, top_n: int) -> None:
             stroked=True,
             get_line_color=[255, 255, 255],
             line_width_min_pixels=1,
-            pickable=True,
-        )
-        view_state = pdk.ViewState(
-            latitude=float(map_df["lat"].mean()),
-            longitude=float(map_df["lon"].mean()),
-            zoom=10.0,
-        )
-        tooltip = {
-            "html": (
-                "<div dir='rtl'>"
+            tooltip_html=(
                 "<b>{stop_name}</b> ({city}) · מק״ט {stop_code}<br/>"
                 "<b>מפעיל:</b> {operator_name} | <b>קו:</b> {line_number}<br/>"
                 "<b>איחור ממוצע:</b> {avg_delay_min} דק' (P90: {p90_delay_min} דק')<br/>"
                 "<b>עמידה בזמנים:</b> {on_time_pct}% ({valid_delay_stops} תצפיות)"
-                "</div>"
             ),
-            "style": {"backgroundColor": "#1e293b", "color": "white"},
-        }
-        st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view_state, tooltip=tooltip))
+        )
 
     st.divider()
     st.subheader(f"דירוג {min(top_n, len(filtered))} התחנות בעלות האיחור הממוצע הגבוה ביותר")
     top_df = filtered.head(top_n).copy()
-    top_df["stop_label"] = (
-        "קו "
-        + top_df["line_number"].astype(str)
-        + " · "
-        + top_df["stop_name"].astype(str)
-        + " ("
-        + top_df["stop_code"].astype(str)
-        + ")"
-    )
-    chart = (
-        alt.Chart(top_df)
-        .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-        .encode(
-            x=alt.X("avg_delay_min:Q", title="איחור הגעה ממוצע (דקות)"),
-            y=alt.Y(
-                "stop_label:N",
-                sort="-x",
-                title="קו ותחנה",
-                axis=alt.Axis(labelLimit=280),
-            ),
-            color=alt.Color(
-                "avg_delay_min:Q",
-                scale=alt.Scale(scheme="reds"),
-                legend=None,
-            ),
-            tooltip=[
-                alt.Tooltip("operator_name:N", title="מפעיל"),
-                alt.Tooltip("line_number:N", title="קו"),
-                alt.Tooltip("stop_name:N", title="תחנה"),
-                alt.Tooltip("city:N", title="עיר"),
-                alt.Tooltip("avg_delay_min:Q", title="איחור ממוצע (דק')", format=".1f"),
-                alt.Tooltip("p90_delay_min:Q", title="איחור P90 (דק')", format=".1f"),
-                alt.Tooltip("on_time_pct:Q", title="% בזמן", format=".1f"),
-                alt.Tooltip("valid_delay_stops:Q", title="תצפיות", format=","),
-            ],
-        )
-        .properties(height=max(280, len(top_df) * 28))
-    )
-    st.altair_chart(chart, use_container_width=True)
-
-    table_cols = [
-        "operator_name",
-        "line_number",
-        "stop_code",
-        "stop_name",
-        "city",
-        "valid_delay_stops",
-        "avg_delay_min",
-        "p90_delay_min",
-        "on_time_pct",
-        "late_5m_pct",
+    top_df["stop_label"] = [
+        f"קו {r['line_number']} · {r['stop_name']} ({r['stop_code']})" for r in records[:top_n]
     ]
-    st.dataframe(
-        filtered[table_cols],
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "operator_name": st.column_config.TextColumn("מפעיל"),
-            "line_number": st.column_config.TextColumn("קו"),
-            "stop_code": st.column_config.NumberColumn("מק״ט תחנה", format="%d"),
-            "stop_name": st.column_config.TextColumn("שם תחנה"),
-            "city": st.column_config.TextColumn("עיר"),
-            "valid_delay_stops": st.column_config.NumberColumn("תצפיות", format="%d"),
-            "avg_delay_min": st.column_config.NumberColumn("איחור ממוצע (דק')", format="%.1f"),
-            "p90_delay_min": st.column_config.NumberColumn("איחור P90 (דק')", format="%.1f"),
-            "on_time_pct": st.column_config.NumberColumn("בזמן (%)", format="%.1f%%"),
-            "late_5m_pct": st.column_config.NumberColumn("איחור >5 דק' (%)", format="%.1f%%"),
-        },
+    _bar_chart(
+        top_df,
+        ("avg_delay_min:Q", "איחור הגעה ממוצע (דקות)"),
+        ("stop_label:N", "קו ותחנה"),
+        (
+            "operator_name:N line_number:N stop_name:N city:N "
+            "avg_delay_min:Q p90_delay_min:Q on_time_pct:Q valid_delay_stops:Q"
+        ),
+        height=max(280, len(top_df) * 28),
+        label_limit=280,
     )
+    stop_table = filtered.drop(
+        columns=["route_name", "lat", "lon", "planned_stops", "observed_stops"], errors="ignore"
+    )
+    render_report_table(stop_table, key="stops")
 
 
 def render_weekly_trends(trends_df: pd.DataFrame) -> None:
+    """Render multi-day KPIs, trend charts, weekday-vs-weekend summary, and daily table."""
     st.subheader("מגמות רב-יומיות והשוואת ימי חול מול סוף שבוע")
     if trends_df.empty:
         st.info("אין נתונים היסטוריים להצגה.")
         return
-
     if len(trends_df) < 2:
         st.info("נטען כרגע יום שירות אחד בלבד. עם סיום ה-Backfill ב-Airflow יופיעו כאן קווי מגמה.")
 
+    trend_rows = trends_df.to_dict(orient="records")
     total_planned = int(trends_df["planned_rides"].sum())
     total_missed = int(trends_df["missed_rides"].sum())
     overall_missed_pct = (100.0 * total_missed / total_planned) if total_planned else 0.0
-    valid_stop_days = trends_df.dropna(subset=["avg_stop_delay_min"])
-    stop_weights = valid_stop_days["valid_delay_stops"].astype(float)
-    avg_stop_delay = (
-        float((valid_stop_days["avg_stop_delay_min"] * stop_weights).sum() / stop_weights.sum())
-        if stop_weights.sum() > 0
-        else None
+    avg_stop_delay = data.weighted_mean(trend_rows, "avg_stop_delay_min", "valid_delay_stops")
+    _metric_row(
+        ("ימי שירות ב-DWH", f"{len(trends_df)}"),
+        ("סה״כ נסיעות מתוכננות", f"{total_planned:,}"),
+        ("אחוז נסיעות חסרות (מצטבר)", f"{overall_missed_pct:.2f}%"),
+        ("ממוצע איחור תחנות", _format_minutes(avg_stop_delay)),
     )
-    stop_delay_str = (
-        f"\u200e{avg_stop_delay:+.1f}\u200e דק'" if avg_stop_delay is not None else "N/A"
-    )
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("ימי שירות ב-DWH", f"{len(trends_df)}")
-    m2.metric("סה״כ נסיעות מתוכננות", f"{total_planned:,}")
-    m3.metric("אחוז נסיעות חסרות (מצטבר)", f"{overall_missed_pct:.2f}%")
-    m4.metric("ממוצע איחור תחנות", stop_delay_str)
 
     incomplete = trends_df.loc[
         trends_df["valid_delay_stops"].fillna(0).gt(0) & ~trends_df["stop_data_complete"],
@@ -512,168 +568,107 @@ def render_weekly_trends(trends_df: pd.DataFrame) -> None:
     ].tolist()
     if incomplete:
         st.caption(
-            f"כיסוי התחנות של {', '.join(incomplete)} נמוך מ־{STOP_COVERAGE_MIN_RATIO:.0%} "
+            f"כיסוי התחנות של {', '.join(incomplete)} נמוך מ־{data.STOP_COVERAGE_MIN_RATIO:.0%} "
             "מהיום הטיפוסי (הנתונים עדיין בעיבוד ב־OpenBus), ולכן הוא אינו נכלל בממוצעי "
-            "האיחור. הריצו את היום מחדש בעוד יומיים."
+            "האיחור. הריצו את היום מחדש בעוד יומיים.",
+            text_alignment="center",
         )
     if int(trends_df["lines_all_days"].max()) > int(trends_df["analyzed_lines"].max()):
         st.caption(
             "בכל יום נותחה קבוצת קווים אחרת (הקווים העמוסים של אותו יום), ולכן ההשוואה בין "
-            "ימים היא בקירוב. לקבוצת קווים קבועה הגדירו BATCH_LINE_REFS."
+            "ימים היא בקירוב. לקבוצת קווים קבועה הגדירו BATCH_LINE_REFS.",
+            text_alignment="center",
         )
 
     col_left, col_right = st.columns(2)
     with col_left:
         st.markdown("**מגמת אחוז נסיעות חסרות לאורך זמן**")
-        missed_chart = (
-            alt.Chart(trends_df)
-            .mark_line(point=alt.OverlayMarkDef(size=70), color="#ef4444")
-            .encode(
-                x=alt.X("date_str:O", title="תאריך שירות"),
-                y=alt.Y("missed_pct:Q", title="אחוז נסיעות חסרות (%)"),
-                tooltip=[
-                    alt.Tooltip("date_str:N", title="תאריך"),
-                    alt.Tooltip("day_name:N", title="יום"),
-                    alt.Tooltip("planned_rides:Q", title="מתוכננות", format=","),
-                    alt.Tooltip("missed_rides:Q", title="חסרות", format=","),
-                    alt.Tooltip("missed_pct:Q", title="% חסרות", format=".2f"),
-                ],
-            )
-            .properties(height=300)
+        _series_chart(
+            trends_df,
+            ("date_str:O", "תאריך שירות"),
+            ("missed_pct:Q", "אחוז נסיעות חסרות (%)"),
+            "date_str:N day_name:N planned_rides:Q missed_rides:Q missed_pct:Q",
+            point_size=70,
         )
-        st.altair_chart(missed_chart, use_container_width=True)
-
     with col_right:
         st.markdown("**מגמת איחור הגעה ממוצע ברמת התחנה**")
         delay_df = trends_df.dropna(subset=["avg_stop_delay_min"])
         if delay_df.empty:
             st.info("אין עדיין נתוני איחור תחנות לגרף המגמה.")
         else:
-            delay_chart = (
-                alt.Chart(delay_df)
-                .mark_line(point=alt.OverlayMarkDef(size=70), color="#f59e0b")
-                .encode(
-                    x=alt.X("date_str:O", title="תאריך שירות"),
-                    y=alt.Y("avg_stop_delay_min:Q", title="איחור הגעה ממוצע לתחנה (דק')"),
-                    tooltip=[
-                        alt.Tooltip("date_str:N", title="תאריך"),
-                        alt.Tooltip("day_name:N", title="יום"),
-                        alt.Tooltip(
-                            "avg_stop_delay_min:Q", title="איחור תחנות (דק')", format=".1f"
-                        ),
-                        alt.Tooltip("stop_on_time_pct:Q", title="% בזמן", format=".1f"),
-                        alt.Tooltip("valid_delay_stops:Q", title="תצפיות תחנה", format=","),
-                    ],
-                )
-                .properties(height=300)
+            _series_chart(
+                delay_df,
+                ("date_str:O", "תאריך שירות"),
+                ("avg_stop_delay_min:Q", "איחור הגעה ממוצע לתחנה (דק')"),
+                "date_str:N day_name:N avg_stop_delay_min:Q stop_on_time_pct:Q valid_delay_stops:Q",
+                color="#f59e0b",
+                point_size=70,
             )
-            st.altair_chart(delay_chart, use_container_width=True)
 
-    volume_chart = (
-        alt.Chart(trends_df)
-        .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
-        .encode(
-            x=alt.X("date_str:O", title="תאריך שירות"),
-            y=alt.Y("planned_rides:Q", title="נסיעות מתוכננות"),
-            color=alt.Color(
-                "day_type:N",
-                title="סוג יום",
-                scale=alt.Scale(domain=["יום חול", "סוף שבוע"], range=["#2563eb", "#94a3b8"]),
-            ),
-            tooltip=[
-                alt.Tooltip("date_str:N", title="תאריך"),
-                alt.Tooltip("day_name:N", title="יום"),
-                alt.Tooltip("day_type:N", title="סוג יום"),
-                alt.Tooltip("planned_rides:Q", title="מתוכננות", format=","),
-                alt.Tooltip("executed_rides:Q", title="בוצעו", format=","),
-            ],
-        )
-        .properties(height=250, title="היקף נסיעות מתוכננות לפי יום (ימי חול מול סוף שבוע)")
+    st.markdown("**היקף נסיעות מתוכננות לפי יום (ימי חול מול סוף שבוע)**")
+    _series_chart(
+        trends_df,
+        ("date_str:O", "תאריך שירות"),
+        ("planned_rides:Q", "נסיעות מתוכננות"),
+        "date_str:N day_name:N day_type:N planned_rides:Q executed_rides:Q",
+        kind="bar",
+        height=250,
+        color=alt.Color(
+            "day_type:N",
+            title="סוג יום",
+            scale=alt.Scale(domain=["יום חול", "סוף שבוע"], range=["#2563eb", "#94a3b8"]),
+        ),
     )
-    st.altair_chart(volume_chart, use_container_width=True)
 
-    summary_rows = summarize_weekday_vs_weekend(trends_df.to_dict(orient="records"))
+    summary_rows = data.summarize_weekday_vs_weekend(trend_rows)
     if summary_rows:
         st.subheader("השוואת ימי חול מול סוף שבוע")
-        st.dataframe(
-            pd.DataFrame(summary_rows),
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "period_type": st.column_config.TextColumn("סוג יום"),
-                "days": st.column_config.NumberColumn("ימים", format="%d"),
-                "avg_daily_planned": st.column_config.NumberColumn(
-                    "ממוצע נסיעות ליום", format="%d"
-                ),
-                "missed_pct": st.column_config.NumberColumn("% חסרות", format="%.2f%%"),
-                "avg_duration_delta_min": st.column_config.NumberColumn(
-                    "חריגת משך (דק')", format="%.1f"
-                ),
-                "avg_stop_delay_min": st.column_config.NumberColumn(
-                    "איחור תחנות (דק')", format="%.1f"
-                ),
-            },
-        )
+        render_report_table(pd.DataFrame(summary_rows), key="comparison")
 
     st.subheader("טבלת סיכום יומית")
-    table_cols = [
-        "date_str",
-        "day_name",
-        "day_type",
-        "analyzed_lines",
-        "planned_rides",
-        "executed_rides",
-        "missed_rides",
-        "missed_pct",
-        "avg_duration_delta_min",
-        "stop_coverage_pct",
-        "avg_stop_delay_min",
-        "stop_on_time_pct",
-    ]
-    st.dataframe(
-        trends_df[table_cols],
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "date_str": st.column_config.TextColumn("תאריך"),
-            "day_name": st.column_config.TextColumn("יום"),
-            "day_type": st.column_config.TextColumn("סוג יום"),
-            "analyzed_lines": st.column_config.NumberColumn("קווים", format="%d"),
-            "planned_rides": st.column_config.NumberColumn("מתוכננות", format="%d"),
-            "executed_rides": st.column_config.NumberColumn("בוצעו", format="%d"),
-            "missed_rides": st.column_config.NumberColumn("חסרות", format="%d"),
-            "missed_pct": st.column_config.NumberColumn("% חסרות", format="%.2f%%"),
-            "avg_duration_delta_min": st.column_config.NumberColumn(
-                "חריגת משך (דק')", format="%.1f"
-            ),
-            "stop_coverage_pct": st.column_config.NumberColumn("כיסוי תחנות (%)", format="%.1f%%"),
-            "avg_stop_delay_min": st.column_config.NumberColumn("איחור תחנות (דק')", format="%.1f"),
-            "stop_on_time_pct": st.column_config.NumberColumn("תחנות בזמן (%)", format="%.1f%%"),
-        },
-    )
+    render_report_table(trends_df[DAILY_TABLE_COLS], key="daily")
 
 
-def main() -> None:
-    st.markdown(RTL_CSS, unsafe_allow_html=True)
-    st.title("🚌 ניטור תחבורה ציבורית בישראל — תכנון (GTFS) מול ביצוע (SIRI)")
+# -- App Entrypoint & Routing --
 
+
+def render_view(view: str, day: date, operator: str | None, top_n: int) -> None:
+    """Use the same reports in the full dashboard and in single-view embeds."""
+    if view == "operators":
+        render_operators_and_lines(
+            load_dwh_table("operators", day), load_dwh_table("worst_lines", day, operator, top_n)
+        )
+    elif view == "stops":
+        render_stop_delays(load_dwh_table("stop_delays", day, operator), top_n)
+    elif view == "trends":
+        render_weekly_trends(load_daily_trends(operator))
+    elif view == "hourly":
+        render_hourly(load_dwh_table("hourly", day, operator))
+    elif view == "live":
+        render_live_tab(operator)
+
+
+def _render_sidebar(requested_date: str | None) -> tuple[date, str | None, int] | None:
+    """Render sidebar filters and return `(selected_date, selected_operator, top_n)` or None."""
     with st.sidebar:
         st.header("סינון וניהול")
-        if st.button("🔄 רענן נתונים", use_container_width=True):
+        if st.button("🔄 רענן נתונים", width="stretch"):
             st.cache_data.clear()
 
         try:
             dates = load_dates()
         except Exception as exc:
             st.error(f"שגיאה בהתחברות ל-PostgreSQL (analyst_ro): {exc}")
-            return
+            return None
 
         if not dates:
             st.warning("עדיין אין נתונים ב-dwh.agg_line_daily. המתן לסיום הריצה של Airflow.")
-            return
+            return None
 
-        selected_date = st.selectbox("תאריך שירות", dates, index=0)
-        ops_df = load_operators(selected_date)
+        date_index = next((i for i, d in enumerate(dates) if str(d) == requested_date), 0)
+        selected_date = st.selectbox("תאריך שירות", dates, index=date_index)
+
+        ops_df = load_dwh_table("operators", selected_date)
         operator_options = [ALL_OPERATORS, *sorted(ops_df["operator_name"].dropna().tolist())]
         selected_op_label = st.selectbox("סינון לפי מפעיל", operator_options, index=0)
         selected_op = None if selected_op_label == ALL_OPERATORS else selected_op_label
@@ -682,37 +677,39 @@ def main() -> None:
         st.divider()
         st.caption("🔒 מחובר ל-PostgreSQL כמשתמש `analyst_ro` (קריאה בלבד על סכימת `dwh`).")
 
-    kpis = load_kpis(selected_date, selected_op)
-    render_kpis(kpis)
+    return selected_date, selected_op, top_n
 
-    tab_ops, tab_stops, tab_trends, tab_hourly, tab_live = st.tabs(
-        [
-            "📊 מפעילים וקווים בעייתיים",
-            "🚏 איחורים ברמת התחנה",
-            "📈 מגמות רב-יומיות",
-            "⏰ פילוח שעתי",
-            "🗺️ מפה חיה ו-Spark Streaming",
-        ]
-    )
 
-    with tab_ops:
-        worst_df = load_worst_lines(selected_date, selected_op, top_n)
-        render_operators_and_lines(ops_df, worst_df)
+def main() -> None:
+    st.markdown(RTL_CSS, unsafe_allow_html=True)
+    view = st.query_params.get("view")
+    requested_date = st.query_params.get("date")
+    if st.query_params.get("focus") == "1" and view in TAB_LABELS:
+        st.markdown(
+            '<style>[data-testid="stMainBlockContainer"] {padding: 0 1.5rem 2rem}</style>',
+            unsafe_allow_html=True,
+        )
+        try:
+            day = date.fromisoformat(requested_date) if requested_date else date.today()
+        except ValueError:
+            st.error("תאריך השירות בקישור אינו תקין.")
+            return
+        render_view(view, day, None, 15)
+        return
 
-    with tab_stops:
-        stops_df = load_stop_delays(selected_date, selected_op)
-        render_stop_delays(stops_df, top_n)
+    st.title("🚌 ניטור תחבורה ציבורית בישראל — תכנון (GTFS) מול ביצוע (SIRI)")
 
-    with tab_trends:
-        trends_df = load_daily_trends(selected_op)
-        render_weekly_trends(trends_df)
+    sidebar_selection = _render_sidebar(requested_date)
+    if sidebar_selection is None:
+        return
+    selected_date, selected_op, top_n = sidebar_selection
 
-    with tab_hourly:
-        hourly_df = load_hourly(selected_date, selected_op)
-        render_hourly(hourly_df)
+    render_kpis(load_kpis(selected_date, selected_op))
 
-    with tab_live:
-        render_live_tab(selected_op)
+    tabs = st.tabs(list(TAB_LABELS.values()), default=TAB_LABELS.get(view))
+    for name, tab in zip(TAB_LABELS, tabs, strict=True):
+        with tab:
+            render_view(name, selected_date, selected_op, top_n)
 
 
 if __name__ == "__main__":

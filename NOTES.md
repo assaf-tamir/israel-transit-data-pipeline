@@ -10,7 +10,7 @@ explain at the project defense.
   message as read before it reached Elasticsearch, and a failed write would lose it
   silently (at-most-once).
 - **Replays do not create duplicates** because every document has a deterministic `_id`
-  (`vehicle_id + timestamp` for buses, `ioc_id` for threats). Re-indexing the same event
+  (`vehicle_id + timestamp`). Re-indexing the same event
   overwrites it. That is why `docs.count` can be lower than the number of messages sent.
 - **Retry vs. dead-letter.** Transport errors, HTTP 429 and 5xx are transient: retried
   with exponential backoff. If Elasticsearch stays down, the consumer stops *without
@@ -23,7 +23,7 @@ explain at the project defense.
 
 ## 2. Landing zone (input of the batch layer)
 
-- A **separate consumer group** (`poc-landing-sink`) writes raw messages to
+- A **separate consumer group** (`transit-landing-sink`) writes raw messages to
   `data/landing/topic=<t>/dt=<date>/hour=<hour>/part-p<partition>-o<first>-o<last>.ndjson`.
   Separate group = independent offsets: an Elasticsearch outage does not stop the raw
   history from being stored, and vice versa.
@@ -57,8 +57,10 @@ explain at the project defense.
   (`common/config.py`), so the same code runs on the host and in Docker.
 - Defaults use `127.0.0.1`, not `localhost`: on Windows `localhost` may resolve to `::1`
   first, and another local process can be listening there.
-- Kibana data views and both maps are created by `setup_kibana.py` (saved-objects import
-  with fixed ids, `overwrite=true`), so dashboards are reproducible and versioned in git.
+- Kibana data views (`transit-buses`, `transit-line-speed`, `pipeline-logs-*`) and the
+  live map (`Israel Live Buses Map`) are created by `setup_kibana.py` (saved-objects
+  import with fixed ids, `overwrite=true`), so dashboards are reproducible and versioned
+  in git.
 - Healthchecks on Kafka, Elasticsearch and Kibana; services start only when their
   dependencies are healthy, and `es-sink` waits for the one-shot `setup` to finish.
 
@@ -78,8 +80,11 @@ the implementation joins the two underlying tables itself: `/gtfs_rides` (plan) 
 `/siri_rides` (actual), batched by 20 lines per request. Filtering `siri_rides` by GTFS
 date times out on the API side (statement timeout), while its `scheduled_start_time` is
 indexed and fast, so the actual-rides window is a time range. Stop-level delays
-(`*_ride_stops`) are left for future work: one day of one busy line is already thousands
-of stop rows, and the public API is slow.
+(`/gtfs_ride_stops` vs. `/siri_ride_stops`, joined with `/gtfs_stops`) are implemented in
+`batch/openbus.py` and `spark_jobs/transforms.py`, populating `dim_stop`,
+`fact_ride_stop`, `agg_stop_daily`, and `v_stop_delays` for the Streamlit dashboard while
+scoping extraction to the busiest lines (`BATCH_MAX_LINES`) to keep public API load
+manageable.
 
 ## 6. Batch layer (Mongo -> Spark -> MinIO + Postgres)
 
@@ -142,8 +147,10 @@ of stop rows, and the public API is slow.
 - **MinIO image**: upstream stopped publishing images on Docker Hub; the community build
   `pgsty/minio` runs the same MinIO server.
 - **Profiles keep the default light**: `docker compose up` = streaming only (~4 GB RAM);
-  `--profile batch` adds Mongo, Postgres, MinIO, Spark and Airflow; `--profile spark` adds
-  the streaming job.
+  `--profile batch` adds Mongo, Postgres, MinIO, Spark, Airflow and the Streamlit
+  dashboard; `--profile spark` adds the streaming job; `--profile dashboard` starts the
+  dashboard with its Postgres and Elasticsearch dependencies. Postgres connection settings
+  are unified as `DWH_HOST`/`DWH_PORT` across batch, Spark, and the dashboard.
 - **Logs to Elasticsearch** from a small logging handler (buffered, background thread,
   bounded buffer, drops with one stderr warning if ES is down) rather than a Filebeat
   sidecar: no extra container, and the records keep their structure (service, logger, level).
@@ -154,8 +161,8 @@ of stop rows, and the public API is slow.
   *first* N pings of the window, so the live map is a sample, not every bus.
 - `traffic_status` is derived from instantaneous speed only; a bus standing at a stop
   is `STOPPED`, not necessarily congested.
-- Cyber track: the GeoIP location is that of the IP, often a proxy/CDN, not the attacker.
 - SIRI `duration_minutes` is measured between the first and last GPS report of a ride, so
   it can include layover time at the terminal; the duration delta is an upper bound of
-  the real delay. Stop-level arrival delays would be the precise measure (future work).
+  the real delay. Stop-level arrival delays (`fact_ride_stop` / `agg_stop_daily`) give a
+  more precise per-stop view, though SIRI stop observation coverage varies by day and line.
 - The batch analyses the 60 busiest lines per day, not the whole network.

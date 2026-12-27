@@ -1,179 +1,154 @@
-"""Sink: Kafka (transit.buses, cyber.threats) -> Elasticsearch via the Bulk API.
+"""Streaming sink: Kafka (`transit.buses`) -> Elasticsearch via the Bulk API.
 
-Delivery is at-least-once: auto-commit is off and offsets are committed only after
-Elasticsearch accepted the whole batch. If the process dies between the bulk write and
-the commit, the batch is read again; deterministic `_id`s turn the replay into an
-overwrite instead of a duplicate.
-
-Messages that can never be indexed (invalid JSON, missing id, mapping errors) are sent
-to the DLQ topic with the reason, so one bad record neither blocks the stream nor
-disappears silently.
+How this consumer works step by step:
+  1. Poll messages from Kafka with auto-commit turned off.
+  2. Parse each JSON message and build a deterministic document `_id` (`{vehicle_id}_{timestamp}`).
+  3. Send bad records (corrupt JSON, missing fields, ES mapping errors) to the Dead-Letter Queue
+     (`pipeline.dlq`) so one broken message never stalls the pipeline or vanishes silently.
+  4. Flush batches to Elasticsearch `/_bulk`, retrying transient 429/5xx/network errors with
+     exponential backoff.
+  5. Manually commit Kafka offsets ONLY after Elasticsearch and the DLQ accept the batch
+     (at-least-once delivery; deterministic `_id`s make replays idempotent overwrites).
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import signal
 import time
 from collections import Counter
-from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from types import FrameType
-from typing import Any
 
 import requests
-from confluent_kafka import Consumer, KafkaError
 
 from common import config
-from common.infra import make_producer, setup_logging
+from common.infra import make_consumer, make_producer, poll_batches, setup_logging
 
 log = logging.getLogger("es_consumer")
-
-TOPIC_TO_INDEX = {
-    config.TRANSIT_TOPIC: config.TRANSIT_INDEX,
-    config.CYBER_TOPIC: config.CYBER_INDEX,
-}
 
 BULK_ATTEMPTS = 5
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
-_running = True
-
 
 @dataclass
 class Doc:
+    """One parsed Kafka message ready to be indexed into Elasticsearch."""
+
     topic: str
     index: str
     doc_id: str
-    payload: dict[str, Any]
+    payload: dict
 
 
-DeadLetter = Callable[[str, bytes, str], None]
-
-
-def build_doc_id(topic: str, payload: dict[str, Any]) -> str:
-    """Stable `_id`: re-sending the same event updates the document instead of adding one."""
-    if topic == config.TRANSIT_TOPIC:
-        vehicle_id, ts = payload.get("vehicle_id"), payload.get("timestamp")
-        if not vehicle_id or not ts:
-            raise ValueError("transit event without vehicle_id/timestamp")
-        return f"{vehicle_id}_{ts}".replace(":", "-").replace("+", "_")
-    ioc_id = payload.get("ioc_id")
-    if not ioc_id:
-        raise ValueError("cyber event without ioc_id")
-    return str(ioc_id)
+def build_doc_id(payload: dict) -> str:
+    """Build a deterministic, URL-safe `_id` from vehicle_id + timestamp so replays overwrite."""
+    vehicle_id, timestamp = payload.get("vehicle_id"), payload.get("timestamp")
+    if not vehicle_id or not timestamp:
+        raise ValueError("transit event without vehicle_id/timestamp")
+    return f"{vehicle_id}_{timestamp}".replace(":", "-").replace("+", "_")
 
 
 def parse_message(topic: str, value: bytes) -> Doc:
-    """Kafka message -> Doc. Raises ValueError for anything that must go to the DLQ."""
-    if topic not in TOPIC_TO_INDEX:
+    """Decode and validate one Kafka message; raises ValueError for DLQ records."""
+    if topic != config.TRANSIT_TOPIC:
         raise ValueError(f"unexpected topic {topic!r}")
     try:
         payload = json.loads(value.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid JSON: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid JSON: {error}") from error
     if not isinstance(payload, dict):
         raise ValueError("payload is not a JSON object")
-    return Doc(topic, TOPIC_TO_INDEX[topic], build_doc_id(topic, payload), payload)
+    return Doc(topic, config.TRANSIT_INDEX, build_doc_id(payload), payload)
 
 
 def bulk_body(docs: list[Doc]) -> bytes:
-    lines = []
-    for doc in docs:
-        lines.append(json.dumps({"index": {"_index": doc.index, "_id": doc.doc_id}}))
-        lines.append(json.dumps(doc.payload, ensure_ascii=False))
+    """Serialize docs into Elasticsearch Bulk API NDJSON (action line + payload line)."""
+    lines = [
+        line
+        for doc in docs
+        for line in (
+            json.dumps({"index": {"_index": doc.index, "_id": doc.doc_id}}),
+            json.dumps(doc.payload, ensure_ascii=False),
+        )
+    ]
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def _post_bulk(session: requests.Session, docs: list[Doc]) -> dict[str, Any]:
-    """One Bulk request, retried on transport errors and 429/5xx. Raises when out of attempts."""
+def _post_bulk(session: requests.Session, docs: list[Doc]) -> dict:
+    """POST one Bulk batch to Elasticsearch, retrying connection errors and 429/5xx."""
+    body = bulk_body(docs)
     for attempt in range(1, BULK_ATTEMPTS + 1):
         try:
-            resp = session.post(
+            response = session.post(
                 f"{config.ES_URL}/_bulk",
-                data=bulk_body(docs),
+                data=body,
                 headers={"Content-Type": "application/x-ndjson"},
                 timeout=30,
             )
-            if resp.status_code not in RETRYABLE_STATUS:
-                resp.raise_for_status()
-                result: dict[str, Any] = resp.json()
-                return result
-            reason = f"HTTP {resp.status_code}"
-        except (requests.ConnectionError, requests.Timeout) as exc:
-            reason = str(exc)
+            if response.status_code not in RETRYABLE_STATUS:
+                response.raise_for_status()
+                return response.json()
+            reason = f"HTTP {response.status_code}"
+        except (requests.ConnectionError, requests.Timeout) as error:
+            reason = str(error)
+
         if attempt < BULK_ATTEMPTS:
+            # Exponential backoff (1s, 2s, 4s, 8s) gives Elasticsearch room to recover.
             delay = 2 ** (attempt - 1)
             log.warning(
-                "Bulk attempt %d/%d failed (%s), retry in %ss",
-                attempt,
-                BULK_ATTEMPTS,
-                reason,
-                delay,
+                "Bulk %d/%d failed (%s), retry in %ss", attempt, BULK_ATTEMPTS, reason, delay
             )
             time.sleep(delay)
+
     raise RuntimeError(f"Elasticsearch bulk failed after {BULK_ATTEMPTS} attempts")
 
 
-def flush(session: requests.Session, docs: list[Doc], dead_letter: DeadLetter) -> Counter[str]:
-    """Indexes `docs`; returns how many were stored per topic.
+def flush(session: requests.Session, docs: list[Doc], dead_letter) -> Counter:
+    """Index `docs` into Elasticsearch and return counts stored per Kafka topic.
 
-    Items rejected with 429 are retried; other per-item errors (e.g. a mapping conflict)
-    are permanent and go to the DLQ. Raises if Elasticsearch stays unreachable, so the
-    caller does not commit offsets for a batch that was not written.
+    Per-item 429s are retried with backoff; permanent errors (e.g. 400 mapping conflicts) go to
+    DLQ; persistent ES outages raise RuntimeError so Kafka offsets are not committed.
     """
-    pending = list(docs)
-    stored: Counter[str] = Counter()
+    pending = docs
+    stored: Counter = Counter()
+
     for attempt in range(1, BULK_ATTEMPTS + 1):
         result = _post_bulk(session, pending)
-        retry: list[Doc] = []
+        retry_docs: list[Doc] = []
+
         for doc, item in zip(pending, result.get("items", []), strict=True):
             outcome = item.get("index", {})
             error = outcome.get("error")
             if error is None:
                 stored[doc.topic] += 1
             elif outcome.get("status") == 429:
-                retry.append(doc)
+                retry_docs.append(doc)
             else:
                 dead_letter(doc.topic, json.dumps(doc.payload).encode("utf-8"), json.dumps(error))
-        if not retry:
+
+        if not retry_docs:
             return stored
-        pending = retry
-        log.warning("%d docs rejected with 429, retry %d/%d", len(retry), attempt, BULK_ATTEMPTS)
+
+        pending = retry_docs
+        log.warning(
+            "%d docs rejected with 429, retry %d/%d", len(retry_docs), attempt, BULK_ATTEMPTS
+        )
         time.sleep(2 ** (attempt - 1))
+
     raise RuntimeError(f"{len(pending)} docs still rejected after {BULK_ATTEMPTS} attempts")
 
 
-def _stop(signum: int, frame: FrameType | None) -> None:
-    global _running
-    _running = False
+class DeadLetterWriter:
+    """Publishes unindexable messages (with error metadata) to the Dead-Letter Queue topic."""
 
+    def __init__(self) -> None:
+        self._producer = make_producer()
+        self.count = 0
 
-def run_consumer() -> None:
-    setup_logging()
-    signal.signal(signal.SIGINT, _stop)
-    signal.signal(signal.SIGTERM, _stop)
-
-    consumer = Consumer(
-        {
-            "bootstrap.servers": config.KAFKA_BOOTSTRAP,
-            "group.id": config.CONSUMER_GROUP,
-            "auto.offset.reset": "earliest",
-            "enable.auto.commit": False,
-        }
-    )
-    consumer.subscribe(list(TOPIC_TO_INDEX))
-    dlq = make_producer()
-    session = requests.Session()
-
-    counts: Counter[str] = Counter()
-    dlq_count = 0
-
-    def dead_letter(topic: str, value: bytes, reason: str) -> None:
-        nonlocal dlq_count
-        dlq_count += 1
+    def __call__(self, topic: str, value: bytes, reason: str) -> None:
+        self.count += 1
         log.warning("DLQ <- %s: %s", topic, reason[:200])
         envelope = {
             "source_topic": topic,
@@ -181,60 +156,50 @@ def run_consumer() -> None:
             "failed_at": datetime.now(timezone.utc).isoformat(),
             "raw_value": value.decode("utf-8", errors="replace"),
         }
-        dlq.produce(config.DLQ_TOPIC, value=json.dumps(envelope, ensure_ascii=False).encode())
+        payload = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+        self._producer.produce(config.DLQ_TOPIC, value=payload)
 
-    buffer: list[Doc] = []
-    uncommitted = 0
-    last_flush = time.monotonic()
+    def flush(self) -> None:
+        self._producer.flush(10)
 
-    def commit_batch() -> None:
-        nonlocal uncommitted, last_flush
-        if uncommitted:
-            stored = flush(session, buffer, dead_letter) if buffer else Counter()
-            counts.update(stored)
-            dlq.flush(10)
+
+def run_consumer() -> None:
+    """Index valid records and flush the DLQ before committing each Kafka batch."""
+    setup_logging()
+    dlq_writer = DeadLetterWriter()
+    counts: Counter = Counter()
+
+    def parse(message) -> Doc | None:
+        topic = message.topic() or ""
+        value = message.value() or b""
+        try:
+            return parse_message(topic, value)
+        except ValueError as error:
+            dlq_writer(topic, value, str(error))
+            return None
+
+    log.info("Listening to %s (Ctrl+C to stop)", config.TRANSIT_TOPIC)
+    with closing(make_consumer(config.CONSUMER_GROUP)) as consumer, requests.Session() as session:
+        for docs, received in poll_batches(
+            consumer,
+            parse,
+            max_size=config.BATCH_SIZE,
+            max_seconds=config.FLUSH_INTERVAL_SEC,
+            poll_timeout=0.5,
+        ):
+            stored = flush(session, docs, dlq_writer) if docs else Counter()
+            dlq_writer.flush()
             consumer.commit(asynchronous=False)
+            counts.update(stored)
             log.info(
                 "Committed %d msgs (%d indexed) | totals %s | DLQ %d",
-                uncommitted,
+                received,
                 stored.total(),
                 dict(counts),
-                dlq_count,
+                dlq_writer.count,
             )
-            buffer.clear()
-            uncommitted = 0
-        last_flush = time.monotonic()
 
-    log.info("Listening to %s (Ctrl+C to stop)", list(TOPIC_TO_INDEX))
-    try:
-        while _running:
-            msg = consumer.poll(timeout=0.5)
-            if msg is not None:
-                err = msg.error()
-                if err is not None:
-                    # A topic exists only after its producer first ran; until then this is expected.
-                    is_missing_topic = err.code() == KafkaError.UNKNOWN_TOPIC_OR_PART
-                    log.log(
-                        logging.WARNING if is_missing_topic else logging.ERROR,
-                        "Kafka: %s",
-                        err.str(),
-                    )
-                else:
-                    uncommitted += 1
-                    topic, value = msg.topic() or "", msg.value() or b""
-                    try:
-                        buffer.append(parse_message(topic, value))
-                    except ValueError as exc:
-                        dead_letter(topic, value, str(exc))
-
-            due = time.monotonic() - last_flush >= config.FLUSH_INTERVAL_SEC
-            if len(buffer) >= config.BATCH_SIZE or due:
-                commit_batch()
-        commit_batch()
-        log.info("Stopped. Totals %s | DLQ %d", dict(counts), dlq_count)
-    finally:
-        session.close()
-        consumer.close()
+    log.info("Stopped. Totals %s | DLQ %d", dict(counts), dlq_writer.count)
 
 
 if __name__ == "__main__":

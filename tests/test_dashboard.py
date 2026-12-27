@@ -1,35 +1,43 @@
 """Unit tests for the Streamlit dashboard read-only data layer."""
 
-from __future__ import annotations
-
 from datetime import date
 from decimal import Decimal
-from typing import Any
 
-import pytest
 import requests
 
 from dashboard import data
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int, payload: dict[str, Any] | None = None) -> None:
+    def __init__(self, status_code, payload=None):
         self.status_code = status_code
         self._payload = payload or {}
 
-    def raise_for_status(self) -> None:
+    def raise_for_status(self):
         if self.status_code >= 400:
             raise requests.HTTPError(f"HTTP {self.status_code}")
 
-    def json(self) -> dict[str, Any]:
+    def json(self):
         return self._payload
 
 
-def test_get_pg_config_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+def _stub_query(monkeypatch, rows):
+    captured = {}
+
+    def fake_query(sql, params=None):
+        captured["sql"] = sql
+        captured["params"] = params
+        return rows
+
+    monkeypatch.setattr(data, "query_rows", fake_query)
+    return captured
+
+
+def test_get_pg_config_defaults_and_overrides(monkeypatch):
     monkeypatch.setattr(data, "load_dotenv", lambda: None)
     for var in (
-        "POSTGRES_HOST",
-        "POSTGRES_PORT",
+        "DWH_HOST",
+        "DWH_PORT",
         "DWH_DB",
         "DWH_ANALYST_USER",
         "DWH_ANALYST_PASSWORD",
@@ -42,8 +50,8 @@ def test_get_pg_config_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -
     assert default_cfg["dbname"] == "transit_dwh"
     assert default_cfg["user"] == "analyst_ro"
 
-    monkeypatch.setenv("POSTGRES_HOST", "postgres")
-    monkeypatch.setenv("POSTGRES_PORT", "5432")
+    monkeypatch.setenv("DWH_HOST", "postgres")
+    monkeypatch.setenv("DWH_PORT", "5432")
     monkeypatch.setenv("DWH_ANALYST_PASSWORD", "custom_ro_pass")
 
     override_cfg = data.get_pg_config()
@@ -52,7 +60,7 @@ def test_get_pg_config_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -
     assert override_cfg["password"] == "custom_ro_pass"
 
 
-def test_status_to_rgb() -> None:
+def test_status_to_rgb():
     assert data.status_to_rgb("FLOWING") == data.STATUS_COLORS_RGB["FLOWING"]
     assert data.status_to_rgb("congested") == data.STATUS_COLORS_RGB["CONGESTED"]
     assert data.status_to_rgb("STOPPED") == data.STATUS_COLORS_RGB["STOPPED"]
@@ -60,7 +68,7 @@ def test_status_to_rgb() -> None:
     assert data.status_to_rgb("UNKNOWN") == data.DEFAULT_COLOR_RGB
 
 
-def test_deduplicate_latest_buses() -> None:
+def test_deduplicate_latest_buses():
     hits = [
         {
             "vehicle_id": "v1",
@@ -106,15 +114,11 @@ def test_deduplicate_latest_buses() -> None:
     assert result[1]["color"] == data.STATUS_COLORS_RGB["CONGESTED"]
 
 
-def test_fetch_daily_kpis_empty_and_populated(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    def fake_query(sql: str, params: tuple[Any, ...] | None = None) -> list[dict[str, Any]]:
-        captured["sql"] = sql
-        captured["params"] = params
-        return [{"planned_rides": 100, "executed_rides": 95, "missed_rides": 5, "missed_pct": 5.0}]
-
-    monkeypatch.setattr(data, "query_rows", fake_query)
+def test_fetch_daily_kpis_empty_and_populated(monkeypatch):
+    captured = _stub_query(
+        monkeypatch,
+        [{"planned_rides": 100, "executed_rides": 95, "missed_rides": 5, "missed_pct": 5.0}],
+    )
     day = date(2026, 12, 15)
     res = data.fetch_daily_kpis(day, "דן")
 
@@ -124,15 +128,15 @@ def test_fetch_daily_kpis_empty_and_populated(monkeypatch: pytest.MonkeyPatch) -
     assert data.WEIGHTED_DURATION_DELTA_SQL in captured["sql"]
     assert "AVG(a.avg_duration_delta_min)" not in captured["sql"]
 
-    monkeypatch.setattr(data, "query_rows", lambda _sql, _params=None: [])
+    _stub_query(monkeypatch, [])
     assert data.fetch_daily_kpis(day) == {}
 
 
-def test_fetch_live_buses_filters_and_handles_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    sent_bodies: list[dict[str, Any]] = []
+def test_fetch_live_buses_filters_and_handles_errors(monkeypatch):
+    sent_bodies = []
 
-    def fake_post(url: str, json: dict[str, Any], timeout: int) -> _FakeResponse:
-        assert url == "http://es:9200/poc-transit-buses/_search"
+    def fake_post(url, json, timeout):
+        assert url == "http://es:9200/transit-buses/_search"
         assert timeout == 5
         sent_bodies.append(json)
         return _FakeResponse(
@@ -162,28 +166,36 @@ def test_fetch_live_buses_filters_and_handles_errors(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(data.requests, "post", lambda *_a, **_kw: _FakeResponse(404))
     assert data.fetch_live_buses(es_url="http://es:9200") == []
 
-    def raise_conn_error(*_a: Any, **_kw: Any) -> Any:
+    def raise_conn_error(*_a, **_kw):
         raise requests.ConnectionError("ES unreachable")
 
     monkeypatch.setattr(data.requests, "post", raise_conn_error)
     assert data.fetch_live_buses(es_url="http://es:9200") == []
 
 
-def test_fetch_live_line_speeds_sorts_desc(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {
-        "hits": {
-            "hits": [
-                {"_source": {"line_number": "1", "window_end": "2026-12-20T12:05:00Z"}},
-                {"_source": {"line_number": "2", "window_end": "2026-12-20T12:15:00Z"}},
-            ]
-        }
-    }
-    monkeypatch.setattr(data.requests, "post", lambda *_a, **_kw: _FakeResponse(200, payload))
-    rows = data.fetch_live_line_speeds(es_url="http://es:9200")
-    assert [r["line_number"] for r in rows] == ["2", "1"]
+def test_line_location_url():
+    assert data.line_location_url({"lat": 32.082250833, "lon": 34.835709}) == (
+        "https://www.google.com/maps/search/?api=1&query=32.08225,34.83571"
+    )
+    for location in (None, {}, {"lat": 32}, {"lat": None, "lon": 35}, {"lat": 32, "lon": 181}):
+        assert data.line_location_url(location) is None
 
 
-def test_delay_to_rgb() -> None:
+def test_fetch_live_line_speeds_sorts_desc(monkeypatch):
+    def fake_post(url, json, timeout):
+        assert url == "http://es:9200/transit-line-speed/_search"
+        assert json["size"] == 1
+        # Sorting a capped result locally cannot recover a newer window outside that page.
+        assert json["sort"] == [{"window_end": {"order": "desc"}}]
+        latest = {"line_number": "2", "window_end": "2026-12-21T12:15:00Z"}
+        return _FakeResponse(200, {"hits": {"hits": [{"_source": latest}]}})
+
+    monkeypatch.setattr(data.requests, "post", fake_post)
+    rows = data.fetch_live_line_speeds(limit=1, es_url="http://es:9200")
+    assert [r["line_number"] for r in rows] == ["2"]
+
+
+def test_delay_to_rgb():
     assert data.delay_to_rgb(None) == data.DEFAULT_COLOR_RGB
     assert data.delay_to_rgb(-1.5) == data.DELAY_COLORS_RGB["ON_TIME"]
     assert data.delay_to_rgb(5.0) == data.DELAY_COLORS_RGB["ON_TIME"]
@@ -191,7 +203,7 @@ def test_delay_to_rgb() -> None:
     assert data.delay_to_rgb(28.4) == data.DELAY_COLORS_RGB["SEVERE"]
 
 
-def test_prepare_stop_map_rows() -> None:
+def test_prepare_stop_map_rows():
     rows = [
         {
             "operator_name": "סופרבוס",
@@ -226,15 +238,8 @@ def test_prepare_stop_map_rows() -> None:
     assert first["radius"] == 500
 
 
-def test_fetch_stop_delays(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    def fake_query(sql: str, params: tuple[Any, ...] | None = None) -> list[dict[str, Any]]:
-        captured["sql"] = sql
-        captured["params"] = params
-        return [{"stop_code": 31424, "avg_delay_min": Decimal("51.7")}]
-
-    monkeypatch.setattr(data, "query_rows", fake_query)
+def test_fetch_stop_delays(monkeypatch):
+    captured = _stub_query(monkeypatch, [{"stop_code": 31424, "avg_delay_min": Decimal("51.7")}])
     day = date(2026, 12, 15)
     rows = data.fetch_stop_delays(day, "סופרבוס", limit=50)
 
@@ -243,30 +248,26 @@ def test_fetch_stop_delays(monkeypatch: pytest.MonkeyPatch) -> None:
     assert captured["params"] == (day, "סופרבוס", "סופרבוס", 50)
 
 
-def test_fetch_daily_trends(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    def fake_query(sql: str, params: tuple[Any, ...] | None = None) -> list[dict[str, Any]]:
-        captured["sql"] = sql
-        captured["params"] = params
-        return [
+def test_fetch_daily_trends(monkeypatch):
+    captured = _stub_query(
+        monkeypatch,
+        [
             {
                 "full_date": date(2026, 12, 15),
                 "planned_rides": 3664,
-                "stop_coverage_pct": Decimal("7.3"),
+                "stop_coverage_pct": Decimal("41.0"),
                 "avg_stop_delay_min": Decimal("10.2"),
                 "stop_on_time_pct": Decimal("40.0"),
             },
             {
                 "full_date": date(2026, 12, 20),
                 "planned_rides": 4004,
-                "stop_coverage_pct": Decimal("1.5"),
+                "stop_coverage_pct": Decimal("8.0"),
                 "avg_stop_delay_min": Decimal("-1.7"),
                 "stop_on_time_pct": Decimal("60.0"),
             },
-        ]
-
-    monkeypatch.setattr(data, "query_rows", fake_query)
+        ],
+    )
     rows = data.fetch_daily_trends("סופרבוס")
 
     assert len(rows) == 2
@@ -274,14 +275,14 @@ def test_fetch_daily_trends(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "analyzed_lines" in captured["sql"]
     complete, incomplete = rows
     assert complete["stop_data_complete"] and complete["avg_stop_delay_min"] == Decimal("10.2")
-    # Coverage far below the typical day (still being processed) is left out, not -1.7 min.
+    # Stop data still being processed by OpenBus is left out instead of showing -1.7 min.
     assert not incomplete["stop_data_complete"]
     assert incomplete["avg_stop_delay_min"] is None and incomplete["stop_on_time_pct"] is None
     assert "lines_all_days" in captured["sql"]
     assert captured["params"] == ("סופרבוס",) * 6
 
 
-def test_summarize_weekday_vs_weekend() -> None:
+def test_summarize_weekday_vs_weekend():
     rows = [
         {
             "is_weekend": False,

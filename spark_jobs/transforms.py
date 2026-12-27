@@ -1,21 +1,30 @@
-"""Pure DataFrame transformations (no I/O), shared by the jobs and the unit tests.
+"""Pure Spark DataFrame transformations (no I/O), shared by batch, streaming, and tests.
 
-Only built-in Spark SQL functions are used - no Python UDFs - so executors never need
-this module on their Python path and the logic runs fully inside the JVM.
+Data flows through the standard Medallion architecture:
+    - Bronze (raw):    Unmodified source documents loaded from MongoDB or Kafka.
+    - Silver (clean):  Typed, deduplicated, joined tables (`silver_pings`, `silver_rides`,
+                       `silver_ride_stops`).
+    - Gold (serving):  Star-schema dimensions (`dim_operator`, `dim_line`, `dim_stop`),
+                       facts (`fact_ride`, `fact_ride_stop`), and daily KPI aggregates
+                       (`agg_line_daily`, `agg_stop_daily`).
+
+Only built-in Spark SQL functions are used (no Python UDFs), so all transformations run
+natively inside the JVM and Spark worker containers never need this Python module on their
+classpath.
 """
 
 from __future__ import annotations
 
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
-from pyspark.sql import types as T
 
 LOCAL_TZ = "Asia/Jerusalem"
 STOPPED = "STOPPED"
+
 # SIRI sometimes keeps a journey "open" for hours after the bus finished (seen in real data:
 # 600-1400 min for a 50 min ride). A duration above max(3 x planned, planned + 120 min) is
 # treated as a reporting artefact: the ride still counts as executed, but its duration is
-# not used for delay KPIs.
+# excluded from delay KPIs.
 OUTLIER_FACTOR = 3.0
 OUTLIER_EXTRA_MIN = 120.0
 
@@ -25,59 +34,66 @@ MAX_STOP_GPS_DISTANCE_M = 200.0
 STOP_DELAY_MIN_BOUND = -30.0
 STOP_DELAY_MAX_BOUND = 120.0
 
+# Stop-level On-Time Performance (OTP) thresholds and tail-latency quantile.
+ON_TIME_EARLY_MIN = -2.0
+ON_TIME_LATE_MIN = 5.0
+P90_QUANTILE = 0.9
+
 
 def _minutes_between(start: Column, end: Column) -> Column:
+    """Return `(end - start)` in minutes, rounded to one decimal place."""
     return F.round((F.unix_timestamp(end) - F.unix_timestamp(start)) / 60.0, 1)
 
 
-def _latest_per_key(df: DataFrame, key: str, order: Column) -> DataFrame:
-    w = Window.partitionBy(key).orderBy(order)
-    return df.withColumn("_rn", F.row_number().over(w)).where("_rn = 1").drop("_rn")
+def _latest_per_key(df: DataFrame, keys: str | list[str], *order: Column) -> DataFrame:
+    """Keep only the single best row per key(s) according to `order`."""
+    key_cols = [keys] if isinstance(keys, str) else keys
+    window = Window.partitionBy(*key_cols).orderBy(*order)
+    return (
+        df.withColumn("_row_num", F.row_number().over(window))
+        .where("_row_num = 1")
+        .drop("_row_num")
+    )
+
+
+def _dwh_keys() -> tuple[Column, Column, Column]:
+    """Standard `(date_key, line_key, operator_key)` columns for Gold star-schema tables."""
+    return (
+        F.date_format("service_date", "yyyyMMdd").cast("int").alias("date_key"),
+        F.col("line_ref").alias("line_key"),
+        F.col("operator_ref").alias("operator_key"),
+    )
 
 
 # ---------------------------------------------------------------- silver
 
 
 def silver_pings(raw: DataFrame) -> DataFrame:
-    """Raw GPS pings -> one typed row per event (replays and overlapping pulls removed)."""
+    """Clean raw GPS pings into one typed row per event (replays and duplicates removed)."""
     return (
         raw.select(
-            F.col("event_id").cast("string").alias("event_id"),
+            F.col("event_id").cast("string"),
             F.to_timestamp("timestamp").alias("ts"),
-            F.col("service_date").cast("date").alias("service_date"),
-            F.col("line_ref").cast("int").alias("line_ref"),
+            F.col("service_date").cast("date"),
+            F.col("line_ref").cast("int"),
             F.col("operator_id").cast("int").alias("operator_ref"),
-            F.col("vehicle_id").cast("string").alias("vehicle_id"),
-            F.col("velocity_kmh").cast("double").alias("velocity_kmh"),
-            F.col("traffic_status").cast("string").alias("traffic_status"),
-            F.col("lat").cast("double").alias("lat"),
-            F.col("lon").cast("double").alias("lon"),
+            F.col("vehicle_id").cast("string"),
+            F.col("velocity_kmh").cast("double"),
+            F.col("traffic_status").cast("string"),
+            F.col("lat").cast("double"),
+            F.col("lon").cast("double"),
         )
         .where(F.col("event_id").isNotNull() & F.col("ts").isNotNull())
         .dropDuplicates(["event_id"])
     )
 
 
-def silver_rides(planned: DataFrame, actual: DataFrame) -> DataFrame:
-    """Planned GTFS rides LEFT JOIN actual SIRI rides on gtfs_ride_id.
-
-    Grain: one planned ride. No match = a missed ride. If several SIRI rides claim the same
-    planned ride (re-sent journeys), the one with a duration is preferred, then the one whose
-    scheduled start is closest to the plan, then the newest. Picking the longest duration
-    instead would bias the delay KPIs upwards.
-    """
-    plan = planned.select(
-        F.col("id").cast("long").alias("gtfs_ride_id"),
-        F.col("service_date").cast("date").alias("service_date"),
-        F.col("gtfs_route__line_ref").cast("int").alias("line_ref"),
-        F.col("gtfs_route__operator_ref").cast("int").alias("operator_ref"),
-        F.to_timestamp("start_time").alias("planned_start"),
-        F.to_timestamp("end_time").alias("planned_end"),
-    ).dropDuplicates(["gtfs_ride_id"])
-
+def _deduplicate_actual_rides(actual: DataFrame, plan: DataFrame) -> DataFrame:
+    """Resolve each actual SIRI ride to today's `gtfs_ride_id` and keep the best report."""
     resolved_key = F.col("gtfs_ride_id").cast("long")
     if "route_gtfs_ride_id" in actual.columns:
-        # A primary ID can refer to another day. Only prefer it if it matches today's plan.
+        # SIRI's primary `gtfs_ride_id` can point to another day; fall back to
+        # `route_gtfs_ride_id` unless it exists in today's planned rides.
         plan_ids = plan.select(F.col("gtfs_ride_id").alias("_plan_gtfs_id"))
         actual = actual.join(plan_ids, resolved_key == plan_ids["_plan_gtfs_id"], "left")
         resolved_key = F.coalesce(F.col("_plan_gtfs_id"), F.col("route_gtfs_ride_id").cast("long"))
@@ -96,22 +112,38 @@ def silver_rides(planned: DataFrame, actual: DataFrame) -> DataFrame:
     ).where(F.col("gtfs_ride_id").isNotNull())
 
     start_gap = F.abs(F.unix_timestamp("_scheduled_start") - F.unix_timestamp("planned_start"))
-    w = Window.partitionBy("gtfs_ride_id").orderBy(
+    # Prefer a reported duration, then the closest scheduled start, then the newest ride.
+    return _latest_per_key(
+        actual_keyed.join(plan.select("gtfs_ride_id", "planned_start"), "gtfs_ride_id"),
+        "gtfs_ride_id",
         F.col("actual_duration_min").isNull().asc(),
         start_gap.asc_nulls_last(),
         F.col("siri_ride_id").desc(),
-    )
-    act = (
-        actual_keyed.join(plan.select("gtfs_ride_id", "planned_start"), "gtfs_ride_id")
-        .withColumn("_rn", F.row_number().over(w))
-        .where("_rn = 1")
-        .drop("_rn", "_scheduled_start", "planned_start")
-    )
+    ).drop("_scheduled_start", "planned_start")
 
-    rides = plan.join(act, "gtfs_ride_id", "left")
+
+def silver_rides(planned: DataFrame, actual: DataFrame) -> DataFrame:
+    """Join planned GTFS rides with actual SIRI rides on `gtfs_ride_id`.
+
+    Grain: one row per planned ride. A planned ride with no SIRI match is a missed ride.
+    Extreme durations are flagged (`duration_outlier`) and nulled out so they cannot skew
+    average delay KPIs.
+    """
+    plan = planned.select(
+        F.col("id").cast("long").alias("gtfs_ride_id"),
+        F.col("service_date").cast("date"),
+        F.col("gtfs_route__line_ref").cast("int").alias("line_ref"),
+        F.col("gtfs_route__operator_ref").cast("int").alias("operator_ref"),
+        F.to_timestamp("start_time").alias("planned_start"),
+        F.to_timestamp("end_time").alias("planned_end"),
+    ).dropDuplicates(["gtfs_ride_id"])
+
+    rides = plan.join(_deduplicate_actual_rides(actual, plan), "gtfs_ride_id", "left")
     planned_duration = _minutes_between(F.col("planned_start"), F.col("planned_end"))
-    limit = F.greatest(planned_duration * OUTLIER_FACTOR, planned_duration + OUTLIER_EXTRA_MIN)
-    is_outlier = F.coalesce(F.col("actual_duration_min") > limit, F.lit(False))
+    outlier_limit = F.greatest(
+        planned_duration * OUTLIER_FACTOR, planned_duration + OUTLIER_EXTRA_MIN
+    )
+    is_outlier = F.coalesce(F.col("actual_duration_min") > outlier_limit, F.lit(False))
     actual_duration = F.when(is_outlier, F.lit(None)).otherwise(F.col("actual_duration_min"))
     return rides.select(
         "gtfs_ride_id",
@@ -135,8 +167,7 @@ def silver_rides(planned: DataFrame, actual: DataFrame) -> DataFrame:
 
 
 def dim_operator(routes: DataFrame, rides: DataFrame) -> DataFrame:
-    """One row per operator; operators seen only in rides get a placeholder name so every
-    fact row has a dimension member (no FK violations, no silently dropped facts)."""
+    """Build the operator dimension with placeholder rows for any ID missing from routes."""
     named = _latest_per_key(
         routes.select(
             F.col("operator_ref").cast("int").alias("operator_key"),
@@ -146,6 +177,9 @@ def dim_operator(routes: DataFrame, rides: DataFrame) -> DataFrame:
         "operator_key",
         F.col("_date").desc(),
     ).drop("_date")
+
+    # left_anti returns operator IDs present in facts but absent from `named`, so we can
+    # create placeholder dimension rows and prevent foreign-key violations in Postgres.
     unknown = (
         rides.select(F.col("operator_ref").alias("operator_key"))
         .distinct()
@@ -156,19 +190,22 @@ def dim_operator(routes: DataFrame, rides: DataFrame) -> DataFrame:
 
 
 def dim_line(routes: DataFrame, rides: DataFrame) -> DataFrame:
+    """Build the bus-line dimension with placeholder rows for any line missing from routes."""
     named = _latest_per_key(
         routes.select(
             F.col("line_ref").cast("int").alias("line_key"),
             F.col("operator_ref").cast("int").alias("operator_key"),
             F.col("route_short_name").cast("string").alias("line_number"),
             F.col("route_long_name").cast("string").alias("route_name"),
-            F.col("route_mkt").cast("string").alias("route_mkt"),
-            F.col("route_direction").cast("string").alias("route_direction"),
+            F.col("route_mkt").cast("string"),
+            F.col("route_direction").cast("string"),
             F.col("date").alias("_date"),
         ).where("line_key IS NOT NULL"),
         "line_key",
         F.col("_date").desc(),
     ).drop("_date")
+
+    # left_anti finds lines present in `rides` that had no GTFS route metadata for the day.
     unknown = (
         rides.select(
             F.col("line_ref").alias("line_key"), F.col("operator_ref").alias("operator_key")
@@ -191,11 +228,10 @@ def dim_line(routes: DataFrame, rides: DataFrame) -> DataFrame:
 
 
 def fact_ride(rides: DataFrame) -> DataFrame:
+    """Shape Silver rides into the star-schema `dwh.fact_ride` layout."""
     return rides.select(
         "gtfs_ride_id",
-        F.date_format("service_date", "yyyyMMdd").cast("int").alias("date_key"),
-        F.col("line_ref").alias("line_key"),
-        F.col("operator_ref").alias("operator_key"),
+        *_dwh_keys(),
         "planned_start",
         "planned_end",
         "planned_duration_min",
@@ -210,7 +246,7 @@ def fact_ride(rides: DataFrame) -> DataFrame:
 
 
 def agg_line_daily(rides: DataFrame, pings: DataFrame) -> DataFrame:
-    """Grain: line x service date. Ride KPIs from the plan/actual join, speed KPIs from GPS."""
+    """Aggregate daily KPIs per line: missed-ride rates from rides + speed metrics from GPS."""
     ride_kpis = rides.groupBy("service_date", "line_ref", "operator_ref").agg(
         F.count("*").cast("int").alias("planned_rides"),
         F.sum(F.col("is_executed").cast("int")).cast("int").alias("executed_rides"),
@@ -228,9 +264,7 @@ def agg_line_daily(rides: DataFrame, pings: DataFrame) -> DataFrame:
         )
     )
     return ride_kpis.join(gps_kpis, ["service_date", "line_ref"], "left").select(
-        F.date_format("service_date", "yyyyMMdd").cast("int").alias("date_key"),
-        F.col("line_ref").alias("line_key"),
-        F.col("operator_ref").alias("operator_key"),
+        *_dwh_keys(),
         "planned_rides",
         "executed_rides",
         (F.col("planned_rides") - F.col("executed_rides")).alias("missed_rides"),
@@ -248,19 +282,13 @@ def agg_line_daily(rides: DataFrame, pings: DataFrame) -> DataFrame:
 # ---------------------------------------------------------------- stop-level delays
 
 
-def silver_ride_stops(
-    planned_stops: DataFrame, actual_stops: DataFrame, rides: DataFrame
-) -> DataFrame:
-    """Join planned GTFS stops to executed SIRI stops on (siri_ride_id, stop_sequence).
-
-    Inner-joining with `rides` keeps only rides present in fact_ride and attaches the
-    canonical siri_ride_id, line_ref and operator_ref.
-    """
-    plan = (
+def _clean_planned_stops(planned_stops: DataFrame) -> DataFrame:
+    """Select, cast, filter, and deduplicate planned GTFS stop schedules."""
+    return (
         planned_stops.select(
             F.col("id").cast("long").alias("gtfs_ride_stop_id"),
-            F.col("gtfs_ride_id").cast("long").alias("gtfs_ride_id"),
-            F.col("stop_sequence").cast("int").alias("stop_sequence"),
+            F.col("gtfs_ride_id").cast("long"),
+            F.col("stop_sequence").cast("int"),
             F.to_timestamp("arrival_time").alias("planned_arrival"),
             F.col("gtfs_stop__code").cast("int").alias("stop_key"),
             F.col("gtfs_stop__name").cast("string").alias("stop_name"),
@@ -278,40 +306,46 @@ def silver_ride_stops(
         .dropDuplicates(["gtfs_ride_stop_id"])
     )
 
-    act_window = Window.partitionBy("siri_ride_id", "stop_sequence").orderBy(
+
+def _clean_actual_stops(actual_stops: DataFrame) -> DataFrame:
+    """Keep the closest valid GPS arrival per `(siri_ride_id, stop_sequence)`."""
+    valid = actual_stops.select(
+        F.col("siri_ride_id").cast("long"),
+        F.col("order").cast("int").alias("stop_sequence"),
+        F.to_timestamp("nearest_siri_vehicle_location__recorded_at_time").alias("actual_arrival"),
+        F.col("nearest_siri_vehicle_location__distance_from_siri_ride_stop_meters")
+        .cast("double")
+        .alias("gps_distance_m"),
+    ).where(
+        F.col("siri_ride_id").isNotNull()
+        & F.col("stop_sequence").isNotNull()
+        & F.col("actual_arrival").isNotNull()
+        & (F.col("gps_distance_m").isNull() | (F.col("gps_distance_m") <= MAX_STOP_GPS_DISTANCE_M))
+    )
+    return _latest_per_key(
+        valid,
+        ["siri_ride_id", "stop_sequence"],
         F.col("gps_distance_m").asc_nulls_last(),
         F.col("actual_arrival").asc_nulls_last(),
     )
-    act = (
-        actual_stops.select(
-            F.col("siri_ride_id").cast("long").alias("siri_ride_id"),
-            F.col("order").cast("int").alias("stop_sequence"),
-            F.to_timestamp("nearest_siri_vehicle_location__recorded_at_time").alias(
-                "actual_arrival"
-            ),
-            F.col("nearest_siri_vehicle_location__distance_from_siri_ride_stop_meters")
-            .cast("double")
-            .alias("gps_distance_m"),
-        )
-        .where(
-            F.col("siri_ride_id").isNotNull()
-            & F.col("stop_sequence").isNotNull()
-            & F.col("actual_arrival").isNotNull()
-            & (
-                F.col("gps_distance_m").isNull()
-                | (F.col("gps_distance_m") <= MAX_STOP_GPS_DISTANCE_M)
-            )
-        )
-        .withColumn("_rn", F.row_number().over(act_window))
-        .where("_rn = 1")
-        .drop("_rn")
-    )
+
+
+def silver_ride_stops(
+    planned_stops: DataFrame, actual_stops: DataFrame, rides: DataFrame
+) -> DataFrame:
+    """Join planned GTFS stops to executed SIRI stops on `(siri_ride_id, stop_sequence)`.
+
+    Inner-joining with `rides` keeps only rides present in `fact_ride` and attaches the
+    canonical `siri_ride_id`, `line_ref`, and `operator_ref`.
+    """
+    plan = _clean_planned_stops(planned_stops)
+    actual_deduped = _clean_actual_stops(actual_stops)
 
     joined = plan.join(
         rides.select("gtfs_ride_id", "siri_ride_id", "service_date", "line_ref", "operator_ref"),
         "gtfs_ride_id",
         "inner",
-    ).join(act, ["siri_ride_id", "stop_sequence"], "left")
+    ).join(actual_deduped, ["siri_ride_id", "stop_sequence"], "left")
 
     raw_delay = _minutes_between(F.col("planned_arrival"), F.col("actual_arrival"))
     is_outlier = F.coalesce(
@@ -342,33 +376,30 @@ def silver_ride_stops(
 
 
 def dim_stop(ride_stops: DataFrame) -> DataFrame:
-    """One row per physical stop (Ministry of Transport stop code)."""
-    w = Window.partitionBy("stop_key").orderBy(
+    """Build one dimension row per physical stop (Ministry of Transport stop code)."""
+    # Prefer rows that have a non-null stop name and city before falling back to latest ID.
+    deduped = _latest_per_key(
+        ride_stops.select("stop_key", "stop_name", "city", "lat", "lon", "gtfs_ride_stop_id"),
+        "stop_key",
         F.col("stop_name").isNotNull().desc(),
         F.col("city").isNotNull().desc(),
         F.col("gtfs_ride_stop_id").desc(),
     )
-    return (
-        ride_stops.select("stop_key", "stop_name", "city", "lat", "lon", "gtfs_ride_stop_id")
-        .withColumn("_rn", F.row_number().over(w))
-        .where("_rn = 1")
-        .select(
-            "stop_key",
-            F.coalesce("stop_name", F.concat(F.lit("Stop "), F.col("stop_key"))).alias("stop_name"),
-            "city",
-            F.round("lat", 6).alias("lat"),
-            F.round("lon", 6).alias("lon"),
-        )
+    return deduped.select(
+        "stop_key",
+        F.coalesce("stop_name", F.concat(F.lit("Stop "), F.col("stop_key"))).alias("stop_name"),
+        "city",
+        F.round("lat", 6).alias("lat"),
+        F.round("lon", 6).alias("lon"),
     )
 
 
 def fact_ride_stop(ride_stops: DataFrame) -> DataFrame:
+    """Shape Silver ride stops into the star-schema `dwh.fact_ride_stop` layout."""
     return ride_stops.select(
         "gtfs_ride_stop_id",
         "gtfs_ride_id",
-        F.date_format("service_date", "yyyyMMdd").cast("int").alias("date_key"),
-        F.col("line_ref").alias("line_key"),
-        F.col("operator_ref").alias("operator_key"),
+        *_dwh_keys(),
         "stop_key",
         "stop_sequence",
         "planned_arrival",
@@ -382,31 +413,33 @@ def fact_ride_stop(ride_stops: DataFrame) -> DataFrame:
 
 
 def agg_stop_daily(ride_stops: DataFrame) -> DataFrame:
-    """Grain: line x stop x service date. Arrival delay distribution and OTP KPIs."""
-    valid = F.col("arrival_delay_min").isNotNull()
-    on_time = (valid & F.col("arrival_delay_min").between(-2.0, 5.0)).cast("int")
-    late_5m = (valid & (F.col("arrival_delay_min") > 5.0)).cast("int")
-    valid_cnt = F.count("arrival_delay_min")
+    """Aggregate daily arrival delay and On-Time Performance KPIs per `(line, stop, date)`."""
+    has_valid_delay = F.col("arrival_delay_min").isNotNull()
+    on_time = (
+        has_valid_delay & F.col("arrival_delay_min").between(ON_TIME_EARLY_MIN, ON_TIME_LATE_MIN)
+    ).cast("int")
+    late_5m = (has_valid_delay & (F.col("arrival_delay_min") > ON_TIME_LATE_MIN)).cast("int")
+    valid_delay_count = F.count("arrival_delay_min")
 
     return (
         ride_stops.groupBy("service_date", "line_ref", "operator_ref", "stop_key")
         .agg(
             F.count("*").cast("int").alias("planned_stops"),
             F.sum(F.col("is_observed").cast("int")).cast("int").alias("observed_stops"),
-            valid_cnt.cast("int").alias("valid_delay_stops"),
+            valid_delay_count.cast("int").alias("valid_delay_stops"),
             F.round(F.avg("arrival_delay_min"), 1).alias("avg_delay_min"),
-            F.round(F.percentile_approx("arrival_delay_min", 0.9, 1000), 1).alias("p90_delay_min"),
-            F.when(valid_cnt > 0, F.round(100.0 * F.sum(on_time) / valid_cnt, 2)).alias(
-                "on_time_pct"
+            F.round(F.percentile_approx("arrival_delay_min", P90_QUANTILE, 1000), 1).alias(
+                "p90_delay_min"
             ),
-            F.when(valid_cnt > 0, F.round(100.0 * F.sum(late_5m) / valid_cnt, 2)).alias(
-                "late_5m_pct"
-            ),
+            F.when(
+                valid_delay_count > 0, F.round(100.0 * F.sum(on_time) / valid_delay_count, 2)
+            ).alias("on_time_pct"),
+            F.when(
+                valid_delay_count > 0, F.round(100.0 * F.sum(late_5m) / valid_delay_count, 2)
+            ).alias("late_5m_pct"),
         )
         .select(
-            F.date_format("service_date", "yyyyMMdd").cast("int").alias("date_key"),
-            F.col("line_ref").alias("line_key"),
-            F.col("operator_ref").alias("operator_key"),
+            *_dwh_keys(),
             "stop_key",
             "planned_stops",
             "observed_stops",
@@ -421,42 +454,33 @@ def agg_stop_daily(ride_stops: DataFrame) -> DataFrame:
 
 # ---------------------------------------------------------------- streaming
 
-BUS_EVENT_SCHEMA = T.StructType(
-    [
-        T.StructField("event_id", T.StringType()),
-        T.StructField("timestamp", T.StringType()),
-        T.StructField("operator_id", T.IntegerType()),
-        T.StructField("line_ref", T.IntegerType()),
-        T.StructField("operator_name", T.StringType()),
-        T.StructField("line_number", T.StringType()),
-        T.StructField("route_name", T.StringType()),
-        T.StructField("vehicle_id", T.StringType()),
-        T.StructField("velocity_kmh", T.DoubleType()),
-        T.StructField("traffic_status", T.StringType()),
-        T.StructField(
-            "location",
-            T.StructType(
-                [T.StructField("lat", T.DoubleType()), T.StructField("lon", T.DoubleType())]
-            ),
-        ),
-    ]
+BUS_EVENT_SCHEMA = (
+    "event_id string, timestamp string, operator_id int, line_ref int, "
+    "operator_name string, line_number string, route_name string, vehicle_id string, "
+    "velocity_kmh double, traffic_status string, location struct<lat:double, lon:double>"
 )
 
 
 def parse_bus_events(kafka_df: DataFrame) -> DataFrame:
-    """Kafka records (binary `value`) -> typed bus events; unparsable records are dropped
-    here because the Python sink already routes them to the DLQ."""
+    """Parse binary Kafka `value` JSON into typed bus events; drop malformed rows.
+
+    Malformed records are already routed to the Dead Letter Queue by `es_consumer.py`.
+    """
     return (
-        kafka_df.select(F.from_json(F.col("value").cast("string"), BUS_EVENT_SCHEMA).alias("e"))
-        .select("e.*")
+        kafka_df.select(F.from_json(F.col("value").cast("string"), BUS_EVENT_SCHEMA).alias("event"))
+        .select("event.*")
         .withColumn("ts", F.to_timestamp("timestamp"))
         .where(F.col("ts").isNotNull() & F.col("line_ref").isNotNull())
     )
 
 
 def line_speed_windows(events: DataFrame, window: str = "5 minutes") -> DataFrame:
-    """Per line and tumbling window: pings, average speed, share of stopped pings and the
-    mean position (to place the line on a map)."""
+    """Aggregate GPS pings per bus line and tumbling event-time window.
+
+    Produces ping count, average speed, percentage of stopped pings, and mean lat/lon
+    for live map placement. Note: the window struct column is named `w` for downstream
+    streaming consumers.
+    """
     return events.groupBy(
         F.window("ts", window).alias("w"), "line_ref", "line_number", "operator_name"
     ).agg(

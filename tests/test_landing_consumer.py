@@ -20,7 +20,7 @@ def test_landing_path_uses_utc_processing_time_and_offset_range():
 def test_write_batch_one_file_per_partition_sorted_by_offset(tmp_path):
     batch = {
         "transit.buses": [(1, 11, b'{"b":1}'), (0, 3, b'{"a":2}'), (0, 2, b'{"a":1}')],
-        "cyber.threats": [(0, 7, b"{broken")],
+        "transit.alerts": [(0, 7, b"{broken")],
     }
 
     files = write_batch(tmp_path, WRITTEN_AT, batch)

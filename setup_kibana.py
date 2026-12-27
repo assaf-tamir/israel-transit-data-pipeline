@@ -1,7 +1,13 @@
-"""Creates the Kibana data views and the two maps as code, so a fresh install shows the
-same dashboards as the screenshots without clicking through the UI.
+"""Bootstrap script: creates Kibana Data Views and the Israel Live Buses Map as code.
 
-Idempotent: objects have fixed ids and are imported with overwrite=true.
+How it works step by step:
+  1. Wait until Kibana's `/api/status` reports `available`.
+  2. Build 4 Kibana Saved Objects in Python: 3 Data Views (`pipeline-logs`, `transit-buses`,
+     `transit-line-speed`) and 1 Live Buses Map colored by `traffic_status`.
+  3. Import them via Kibana's Saved Objects API with `overwrite=true`.
+
+Because every object has a fixed ID and `overwrite=true`, re-running this script is idempotent
+and reproduces the exact same Kibana UI without manual clicking.
 """
 
 from __future__ import annotations
@@ -9,7 +15,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any
 
 from common import config
 from common.http import http_session
@@ -18,11 +23,8 @@ from common.infra import setup_logging
 log = logging.getLogger("setup_kibana")
 
 KIBANA_URL = config.KIBANA_URL
+# Kibana requires the `kbn-xsrf` header on write API calls to protect against CSRF.
 HEADERS = {"kbn-xsrf": "setup_kibana"}
-
-TRANSIT_VIEW = config.TRANSIT_INDEX
-CYBER_VIEW = config.CYBER_INDEX
-LINE_SPEED_VIEW = config.LINE_SPEED_INDEX
 
 BASEMAP = {
     "id": "basemap",
@@ -38,42 +40,57 @@ BASEMAP = {
 }
 
 
-def _categorical(field: str, palette: list[tuple[str | None, str]]) -> dict[str, Any]:
+def _data_view(view_id: str, name: str, time_field: str) -> dict:
+    """Build one Kibana Data View (index-pattern) saved object."""
     return {
-        "type": "DYNAMIC",
-        "options": {
-            "field": {"name": field, "origin": "source"},
-            "type": "CATEGORICAL",
-            "useCustomColorPalette": True,
-            "customColorPalette": [{"stop": stop, "color": color} for stop, color in palette],
-            "colorCategory": "palette_0",
-        },
+        "type": "index-pattern",
+        "id": view_id,
+        "attributes": {"title": view_id, "name": name, "timeFieldName": time_field},
     }
 
 
-def _documents_layer(
-    layer_id: str, label: str, ref: str, tooltip: list[str], fill: dict[str, Any]
-) -> dict[str, Any]:
-    return {
-        "id": layer_id,
+def live_buses_map() -> dict:
+    """Build the Israel Live Buses Kibana Map saved object."""
+    buses_layer = {
+        "id": "buses",
         "type": "GEOJSON_VECTOR",
-        "label": label,
+        "label": "Buses (by traffic status)",
         "sourceDescriptor": {
             "type": "ES_SEARCH",
-            "id": f"{layer_id}-source",
+            "id": "buses-source",
             "geoField": "location",
             "scalingType": "LIMIT",
             "sortField": "timestamp",
             "sortOrder": "desc",
-            "tooltipProperties": tooltip,
+            "tooltipProperties": [
+                "line_number",
+                "route_name",
+                "operator_name",
+                "velocity_kmh",
+                "traffic_status",
+            ],
             "applyGlobalQuery": True,
             "applyGlobalTime": True,
-            "indexPatternRefName": ref,
+            "indexPatternRefName": "layer_1_source_index_pattern",
         },
         "style": {
             "type": "VECTOR",
             "properties": {
-                "fillColor": fill,
+                "fillColor": {
+                    "type": "DYNAMIC",
+                    "options": {
+                        "field": {"name": "traffic_status", "origin": "source"},
+                        "type": "CATEGORICAL",
+                        "useCustomColorPalette": True,
+                        "customColorPalette": [
+                            {"stop": None, "color": "#999999"},
+                            {"stop": "FLOWING", "color": "#54B399"},
+                            {"stop": "CONGESTED", "color": "#D6BF57"},
+                            {"stop": "STOPPED", "color": "#E7664C"},
+                        ],
+                        "colorCategory": "palette_0",
+                    },
+                },
                 "lineColor": {"type": "STATIC", "options": {"color": "#FFFFFF"}},
                 "lineWidth": {"type": "STATIC", "options": {"size": 1}},
                 "iconSize": {"type": "STATIC", "options": {"size": 6}},
@@ -87,70 +104,9 @@ def _documents_layer(
         "maxZoom": 24,
         "includeInFitToBounds": True,
     }
-
-
-def _clusters_layer(layer_id: str, label: str, ref: str) -> dict[str, Any]:
-    return {
-        "id": layer_id,
-        "type": "GEOJSON_VECTOR",
-        "label": label,
-        "sourceDescriptor": {
-            "type": "ES_GEO_GRID",
-            "id": f"{layer_id}-source",
-            "geoField": "location",
-            "requestType": "point",
-            "resolution": "COARSE",
-            "metrics": [{"type": "count"}],
-            "applyGlobalQuery": True,
-            "applyGlobalTime": True,
-            "indexPatternRefName": ref,
-        },
-        "style": {
-            "type": "VECTOR",
-            "properties": {
-                "fillColor": {"type": "STATIC", "options": {"color": "#E7664C"}},
-                "lineColor": {"type": "STATIC", "options": {"color": "#FFFFFF"}},
-                "lineWidth": {"type": "STATIC", "options": {"size": 1}},
-                "iconSize": {
-                    "type": "DYNAMIC",
-                    "options": {
-                        "field": {"name": "doc_count", "origin": "source"},
-                        "minSize": 8,
-                        "maxSize": 32,
-                        "fieldMetaOptions": {"isEnabled": True, "sigma": 3},
-                    },
-                },
-                "labelText": {
-                    "type": "DYNAMIC",
-                    "options": {"field": {"name": "doc_count", "origin": "source"}},
-                },
-                "symbolizeAs": {"options": {"value": "circle"}},
-            },
-            "isTimeAware": True,
-        },
-        "visible": True,
-        "alpha": 0.6,
-        "minZoom": 0,
-        "maxZoom": 24,
-        "includeInFitToBounds": True,
-    }
-
-
-def _map(
-    map_id: str, title: str, center: tuple[float, float], zoom: float, layers: list[dict]
-) -> dict[str, Any]:
-    refs = [
-        {
-            "name": layer["sourceDescriptor"]["indexPatternRefName"],
-            "type": "index-pattern",
-            "id": layer.pop("_view"),
-        }
-        for layer in layers
-        if "_view" in layer
-    ]
     map_state = {
-        "zoom": zoom,
-        "center": {"lon": center[0], "lat": center[1]},
+        "zoom": 7,
+        "center": {"lon": 34.9, "lat": 31.8},
         "timeFilters": {"from": "now-24h", "to": "now"},
         "refreshConfig": {"isPaused": False, "interval": 30000},
         "query": {"query": "", "language": "kuery"},
@@ -159,63 +115,44 @@ def _map(
     }
     return {
         "type": "map",
-        "id": map_id,
+        "id": "israel-live-buses",
         "attributes": {
-            "title": title,
+            "title": "Israel Live Buses Map",
             "description": "Created by setup_kibana.py",
-            "layerListJSON": json.dumps([BASEMAP, *layers]),
+            "layerListJSON": json.dumps([BASEMAP, buses_layer]),
             "mapStateJSON": json.dumps(map_state),
             "uiStateJSON": json.dumps({"isLayerTOCOpen": True, "openTOCDetails": []}),
         },
-        "references": refs,
+        "references": [
+            {
+                "name": "layer_1_source_index_pattern",
+                "type": "index-pattern",
+                "id": config.TRANSIT_INDEX,
+            }
+        ],
     }
 
 
-def _with_view(layer: dict[str, Any], view_id: str) -> dict[str, Any]:
-    return {**layer, "_view": view_id}
-
-
-def saved_objects() -> list[dict[str, Any]]:
-    log_view = {
-        "type": "index-pattern",
-        "id": config.LOG_INDEX,
-        "attributes": {"title": config.LOG_INDEX, "name": "Pipeline logs",
-                       "timeFieldName": "@timestamp"},
-    }  # fmt: skip
-    views = [log_view, *[
-        {"type": "index-pattern", "id": view, "attributes": {"title": view, "name": view,
-                                                             "timeFieldName": "timestamp"}}
-        for view in (TRANSIT_VIEW, CYBER_VIEW, LINE_SPEED_VIEW)
-    ]]  # fmt: skip
-    buses = _documents_layer(
-        "buses", "Buses (by traffic status)", "layer_1_source_index_pattern",
-        ["line_number", "route_name", "operator_name", "velocity_kmh", "traffic_status"],
-        _categorical("traffic_status", [(None, "#999999"), ("FLOWING", "#54B399"),
-                                        ("CONGESTED", "#D6BF57"), ("STOPPED", "#E7664C")]),
-    )  # fmt: skip
-    threats = _documents_layer(
-        "threats", "IOCs (by severity)", "layer_1_source_index_pattern",
-        ["malware_family", "threat_type", "attacker_ip", "isp", "country", "severity"],
-        _categorical("severity", [(None, "#999999"), ("HIGH", "#E7664C"), ("MEDIUM", "#D6BF57")]),
-    )  # fmt: skip
-    clusters = _clusters_layer("threat-clusters", "IOC clusters", "layer_2_source_index_pattern")
+def saved_objects() -> list[dict]:
+    """Return all Kibana saved objects (3 Data Views + 1 Live Buses Map)."""
     return [
-        *views,
-        _map("israel-live-buses", "Israel Live Buses Map", (34.9, 31.8), 7,
-             [_with_view(buses, TRANSIT_VIEW)]),
-        _map("global-cyber-radar", "POC - Global Cyber Radar", (15.0, 30.0), 1.5,
-             [_with_view(threats, CYBER_VIEW), _with_view(clusters, CYBER_VIEW)]),
-    ]  # fmt: skip
+        _data_view(config.LOG_INDEX, "Pipeline logs", "@timestamp"),
+        _data_view(config.TRANSIT_INDEX, config.TRANSIT_INDEX, "timestamp"),
+        _data_view(config.LINE_SPEED_INDEX, config.LINE_SPEED_INDEX, "timestamp"),
+        live_buses_map(),
+    ]
 
 
-def wait_for_kibana(session: Any, timeout_sec: float = 180) -> None:
+def wait_for_kibana(session, timeout_sec: float = 180) -> None:
+    """Poll Kibana's status endpoint until it reports `available` or the timeout expires."""
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         try:
-            resp = session.get(f"{KIBANA_URL}/api/status", timeout=5)
-            if resp.ok and resp.json()["status"]["overall"]["level"] == "available":
+            response = session.get(f"{KIBANA_URL}/api/status", timeout=5)
+            if response.ok and response.json()["status"]["overall"]["level"] == "available":
                 return
-        except Exception:  # Kibana is still starting: connection refused / 503 / partial JSON
+        except Exception:
+            # Kibana is still booting (connection refused, 503, or incomplete JSON).
             pass
         log.info("Waiting for Kibana at %s ...", KIBANA_URL)
         time.sleep(5)
@@ -223,23 +160,23 @@ def wait_for_kibana(session: Any, timeout_sec: float = 180) -> None:
 
 
 def main() -> None:
+    """Wait for Kibana and import all Data Views and Maps idempotently."""
     setup_logging()
-    session = http_session(retries=2)
-    wait_for_kibana(session)
-
     ndjson = "\n".join(json.dumps(obj) for obj in saved_objects()) + "\n"
-    resp = session.post(
-        f"{KIBANA_URL}/api/saved_objects/_import",
-        params={"overwrite": "true"},
-        headers=HEADERS,
-        files={"file": ("objects.ndjson", ndjson.encode("utf-8"), "application/ndjson")},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    result = resp.json()
+    with http_session(retries=2) as session:
+        wait_for_kibana(session)
+        response = session.post(
+            f"{KIBANA_URL}/api/saved_objects/_import",
+            params={"overwrite": "true"},
+            headers=HEADERS,
+            files={"file": ("objects.ndjson", ndjson.encode("utf-8"), "application/ndjson")},
+            timeout=30,
+        )
+    response.raise_for_status()
+    result = response.json()
     if not result.get("success"):
         raise SystemExit(f"Kibana import failed: {json.dumps(result.get('errors'))[:1000]}")
-    log.info("[OK] Imported %d Kibana objects (4 data views + 2 maps)", result["successCount"])
+    log.info("[OK] Imported %d Kibana objects (3 data views + 1 map)", result["successCount"])
     log.info("Open %s/app/maps", KIBANA_URL)
 
 
