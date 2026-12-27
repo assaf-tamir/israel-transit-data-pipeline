@@ -1884,11 +1884,14 @@ def main() -> None:
     view = st.query_params.get("view")
     requested_date = st.query_params.get("date")
     if st.query_params.get("focus") == "1" and view in TAB_LABELS:
-        if view != "compare":
-            st.markdown(
-                '<style>[data-testid="stMainBlockContainer"] {padding: 0 1.5rem 2rem}</style>',
-                unsafe_allow_html=True,
-            )
+        # Hide the Streamlit toolbar: with reduced top padding it covers the view's heading.
+        st.markdown(
+            "<style>"
+            '[data-testid="stHeader"] {display: none}'
+            '[data-testid="stMainBlockContainer"] {padding: 1rem 1.5rem 2rem}'
+            "</style>",
+            unsafe_allow_html=True,
+        )
         try:
             day = date.fromisoformat(requested_date) if requested_date else date.today()
             if view == "compare" and not requested_date:
