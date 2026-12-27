@@ -70,6 +70,17 @@ def test_status_to_rgb():
     assert data.status_to_rgb("UNKNOWN") == data.DEFAULT_COLOR_RGB
 
 
+def test_missing_speed_is_distinct_from_a_stationary_bus():
+    bus = {"location": {"lat": 32.08, "lon": 34.78}}
+    missing, stopped = data.deduplicate_latest_buses(
+        [bus, {**bus, "traffic_status": "STOPPED", "velocity_kmh": 0}]
+    )
+    assert missing["velocity_kmh"] is None
+    assert missing["traffic_status"] == "UNKNOWN"
+    assert missing["speed_label"] == "לא דווחה"
+    assert stopped["speed_label"] == '0 קמ"ש'
+
+
 def test_deduplicate_latest_buses():
     hits = [
         {
@@ -241,13 +252,49 @@ def test_prepare_stop_map_rows():
 
 
 def test_fetch_stop_delays(monkeypatch):
-    captured = _stub_query(monkeypatch, [{"stop_code": 31424, "avg_delay_min": Decimal("51.7")}])
     day = date(2026, 12, 15)
-    rows = data.fetch_stop_delays(day, "סופרבוס", limit=50)
 
-    assert len(rows) == 1
-    assert "dwh.v_stop_delays" in captured["sql"]
-    assert captured["params"] == (day, "סופרבוס", "סופרבוס", 50)
+    # Default (limit=None) fetches ALL rows with no LIMIT clause.
+    captured_all = _stub_query(
+        monkeypatch, [{"stop_code": 31424, "avg_delay_min": Decimal("51.7")}]
+    )
+    rows_all = data.fetch_stop_delays(day, "סופרבוס")
+    assert len(rows_all) == 1
+    assert "dwh.v_stop_delays" in captured_all["sql"]
+    assert "LIMIT" not in captured_all["sql"].upper()
+    assert captured_all["params"] == (day, "סופרבוס", "סופרבוס")
+
+    # Explicit limit appends LIMIT %s and passes it.
+    captured_lim = _stub_query(
+        monkeypatch, [{"stop_code": 31424, "avg_delay_min": Decimal("51.7")}]
+    )
+    rows_lim = data.fetch_stop_delays(day, "סופרבוס", limit=50)
+    assert len(rows_lim) == 1
+    assert "LIMIT %s" in captured_lim["sql"]
+    assert captured_lim["params"] == (day, "סופרבוס", "סופרבוס", 50)
+
+
+def test_newest_bus_report_age_min():
+    now = datetime(2026, 12, 20, 12, 12, 30, tzinfo=timezone.utc)
+    rows = [
+        {"vehicle_id": "v1", "timestamp": "2026-12-20T12:00:00Z"},
+        {"vehicle_id": "v2", "timestamp": "2026-12-20T12:06:00+00:00"},
+        {"vehicle_id": "v3", "timestamp": "not-a-timestamp"},
+        {"vehicle_id": "v4", "timestamp": ""},
+    ]
+    newest, age_min = data.newest_bus_report_age_min(rows, now=now)
+    assert newest == datetime(2026, 12, 20, 12, 6, 0, tzinfo=timezone.utc)
+    assert age_min == 6.5
+
+    # Future timestamp clamps cleanly to 0.0 instead of negative age.
+    future_newest, future_age = data.newest_bus_report_age_min(
+        [{"timestamp": "2026-12-20T12:15:00Z"}], now=now
+    )
+    assert future_newest == datetime(2026, 12, 20, 12, 15, 0, tzinfo=timezone.utc)
+    assert future_age == 0.0
+
+    assert data.newest_bus_report_age_min([], now=now) == (None, None)
+    assert data.newest_bus_report_age_min([{"timestamp": None}], now=now) == (None, None)
 
 
 def test_fetch_daily_trends(monkeypatch):

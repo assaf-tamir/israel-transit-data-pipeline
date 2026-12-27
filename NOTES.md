@@ -30,9 +30,9 @@ explain at the project defense.
 - **Raw bytes, no parsing.** Even a malformed message is kept, so the batch layer can
   decide what to do with it. Cleaning and de-duplication belong to Silver.
 - **Atomic write, then commit:** write `*.tmp` → `fsync` → `os.replace` → commit offsets.
-  A crash between write and commit re-reads the batch. The file name is the offset range,
-  and a Kafka log is immutable, so a replay produces the *same file with the same content*
-  and overwrites it instead of creating a duplicate file.
+  A crash between write and commit can replay the batch. Identical ranges within one
+  processing hour overwrite the same file. Replays across hours or with different
+  batch boundaries can create extra files. MongoDB keys pings by event ID.
 - **`dt` / `hour` = processing time (UTC), not event time.** A late event lands in the
   folder of the hour it arrived. Downstream layers must partition by the event's own
   `timestamp`, not by the folder.
@@ -92,6 +92,11 @@ manageable.
   with its own id as `_id` plus `service_date` / lineage fields. Re-running a day replaces
   documents instead of duplicating them (17,300 landing lines collapsed to 14,764 unique
   pings - the overlap between minute pulls).
+- **Atomic replacement of a raw collection.** For GTFS and SIRI, the daily batch
+  stages and counts the new documents, then publishes the other days and the
+  staged date together using MongoDB `$unionWith` and `$out`. Each publication
+  temporarily needs space for a copy of that collection. Keep a single writer
+  as configured in Airflow. Atomicity applies to each collection individually.
 - **Scope = the 60 busiest lines of the day** (`BATCH_MAX_LINES`), chosen from GPS pings.
   The whole country is tens of thousands of rides a day and the public API is slow; the
   scope makes a daily run take ~2 minutes. If the stream was down that day, the busiest
@@ -113,8 +118,13 @@ manageable.
   routes get placeholder members ("Operator 99", line number = line_ref), and a real name
   is never overwritten by a placeholder in the SQL merge.
 - **Load = staging + one SQL transaction.** Spark writes `staging.*` over JDBC, then one
-  transaction upserts dimensions and replaces the day's facts. A failure leaves the
-  previous state intact; re-running a day gives the same result.
+  transaction upserts dimensions and replaces the day's facts. The merge runs
+  [eight checks](spark_jobs/warehouse_checks.py) before commit. A failure rolls
+  back PostgreSQL. MongoDB and MinIO publish separately.
+- **Stop reruns.** Disabling stop ingestion preserves existing stops. If a new
+  plan drops their parent rides, rerun with stop ingestion enabled. Enabled
+  ingestion clears the stop partitions for a day when there are no planned
+  stops. Missing arrival observations alone leave the planned stops in place.
 - **Lake layout.** `s3a://lake/silver/vehicle_pings/service_date=/operator_ref=`,
   `silver/rides/service_date=`, `gold/agg_line_daily/service_date=` with dynamic partition
   overwrite - a re-run rewrites only that day. One bucket with zone prefixes instead of
@@ -129,8 +139,14 @@ manageable.
   "replace the Python consumer with Spark". Per-event indexing with per-document error
   handling and a DLQ is simpler and more robust in the Python sink; Spark adds value for
   stateful windows: pings, average speed and stopped share per line per 5 minutes.
-- **Event time + 20-minute watermark.** OpenBus delivers pings 5-20 minutes late and pulls
-  overlap; the watermark keeps a window open long enough, then drops its state.
+- **Event time and a 20-minute watermark.** Overlapping pulls can repeat a GPS
+  event. Spark deduplicates by event ID before grouping on line and window.
+  Missing speed contributes to the ping count only. A measured zero counts as stopped.
+- **Checkpoint upgrade.** The new query starts in
+  `/opt/spark/checkpoints/line_speed_v2/<topic>`. Keep the old checkpoint for
+  rollback. On first start Spark replays retained Kafka messages from the earliest
+  available offset. It can overwrite the matching Elasticsearch windows. Verify
+  coverage of the oldest retained window before comparing it to historical data.
 - **`update` mode + deterministic `_id` (line + window start)** makes every re-sent window an
   overwrite in Elasticsearch. Offsets and window state live in the checkpoint volume, so a
   restart resumes without re-reading the topic.

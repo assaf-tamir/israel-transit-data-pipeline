@@ -5,6 +5,7 @@
 !.env.example
 __pycache__/
 *.json
+!docs/run_manifest.json
 .pytest_cache/
 .ruff_cache/
 data/

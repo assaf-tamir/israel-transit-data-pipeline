@@ -1,0 +1,47 @@
+---
+title: Israel Transit Data Pipeline
+---
+flowchart TB
+    subgraph streaming["Live streaming"]
+        SIRI[OpenBus Stride API<br/>SIRI vehicle locations] --> Prod[bus-producer<br/>Every 60 seconds]
+        Prod --> Kafka[(Kafka KRaft<br/>transit.buses)]
+        Kafka --> ESsink[es-sink<br/>At-least-once + DLQ]
+        Kafka --> SparkS[Spark Structured Streaming<br/>5-minute windows per line]
+        Kafka --> Land[landing-sink<br/>Raw NDJSON]
+        ESsink --> ES[(Elasticsearch)]
+        SparkS --> ES
+        ES ---> Kibana[Kibana<br/>Maps and logs]
+    end
+
+    subgraph batch["Daily batch"]
+        Plan[OpenBus Stride API<br/>GTFS routes, rides and stops<br/>SIRI rides and stops] --> Daily[Airflow<br/>Daily at 07:00 Israel time]
+        Daily ----> Mongo[(MongoDB<br/>Raw transit data)]
+        Land --> Mongo
+        Mongo --> SparkB[PySpark batch ETL<br/>Match GTFS and SIRI]
+        SparkB --> MinIO[(MinIO<br/>Silver and gold Parquet)]
+        SparkB --> PG[(PostgreSQL<br/>Star schema and views)]
+        PG --> DQ[8 data quality checks]
+    end
+
+    subgraph weather["Optional weather data"]
+        Meteo[Open-Meteo<br/>Archive and forecast] --> Air[Airflow weather DAGs<br/>Daily archive<br/>Hourly forecast]
+        Air ----> Snap[(MongoDB<br/>Weather snapshots)]
+        Snap ---> Wx[(PostgreSQL<br/>weather_hour)]
+    end
+
+    PG --> Engine[Route comparison<br/>Shared Python engine<br/>dashboard/comparison.py]
+    Wx -->|Historical precipitation| Engine
+    Engine --> Dash[Streamlit dashboard<br/>6 tabs and PyDeck maps]
+    Engine --> Api[FastAPI<br/>Read-only API]
+    Api --> Expo[Expo mobile app<br/>Hebrew and English]
+    PG -->|analyst_ro| Dash
+    ES --> Dash
+
+    classDef compute fill:#123d62,stroke:#123d62,color:#fff
+    classDef storage fill:#e7f0ff,stroke:#5080bd,color:#153559
+    classDef product fill:#ccf4ec,stroke:#128476,color:#094d49
+    classDef source fill:#fff1cf,stroke:#ce923a,color:#704513
+    class Engine compute
+    class Kafka,ES,Mongo,PG,MinIO,Wx,Snap storage
+    class Kibana,Dash,Expo product
+    class SIRI,Plan,Meteo source

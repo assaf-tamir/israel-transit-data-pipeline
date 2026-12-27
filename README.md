@@ -5,10 +5,10 @@
 המערכת עוקבת אחרי אוטובוסים בישראל בזמן אמת ובודקת אם הם נוסעים לפי התכנון. הנתונים מגיעים מ־OpenBus (הסדנא לידע ציבורי), שמספק גם את לוח הזמנים המתוכנן (GTFS) וגם את הנסיעות שבוצעו בפועל (SIRI) ללא צורך במפתח API.
 
 - **ערוץ Streaming:** מיקומי האוטובוסים עוברים דרך Kafka אל Elasticsearch (`transit-buses`) ומוצגים על מפה חיה ב־Kibana. במקביל, Spark Structured Streaming מחשב מהירות ממוצעת ושיעור עצירות לכל קו בחלונות של 5 דקות (`transit-line-speed`), ובודק כברירת מחדל כל 30 שניות אילו חלונות השתנו.
-- **ערוץ Batch:** DAG יומי ב־Airflow אוסף את התכנון ואת הביצוע ל־MongoDB. PySpark מנקה ומחבר ביניהם, שומר Parquet ב־MinIO וטוען Star Schema ל־PostgreSQL. התוצאה: אילו נסיעות מתוכננות לא יצאו, בכמה הנסיעות ארכו יותר מהמתוכנן ובכמה איחרו האוטובוסים לכל תחנה, לפי קו ומפעיל.
+- **ערוץ Batch:** DAG יומי ב־Airflow אוסף את התכנון ואת הביצוע ל־MongoDB. PySpark מנקה ומחבר ביניהם, שומר Parquet ב־MinIO וטוען Star Schema ל־PostgreSQL. התוצאה: לאילו נסיעות מתוכננות לא נמצא דיווח ביצוע, בכמה הנסיעות ארכו יותר מהמתוכנן ובכמה איחרו האוטובוסים לכל תחנה, לפי קו ומפעיל.
 - **דשבורד:** Streamlit בעברית מעל ה־Star Schema (משתמש קריאה בלבד `analyst_ro`) עם מדדי היום, דירוג מפעילים, איחורי תחנות על מפה, מגמות לאורך השבוע, מפה חיה מ־Elasticsearch וטאב שישי להשוואת קווים.
-- **Scenario C, השוואת קווים:** מנוע השוואה אחד בפייתון (ללא תלויות חיצוניות) משרת גם את הדשבורד, גם API ב־FastAPI וגם אפליקציית Expo לנייד. הוא משווה שני קווים ישירים בין אותן שתי תחנות לפי שעת יציאה, מעשיר את הנתונים בגשם היסטורי מ־Open-Meteo, ומסרב לבחור מנצח כשאין מספיק ראיות.
-- **בדיקות ו־CI:** כ־180 בדיקות Python, 24 בדיקות לאפליקציית הנייד, Ruff וחמש משימות ב־GitHub Actions.
+- **השוואת קווים:** מנוע השוואה אחד בפייתון (ללא תלויות חיצוניות) משרת גם את הדשבורד, גם API ב־FastAPI וגם אפליקציית Expo לנייד. הוא משווה שני קווים ישירים בין אותן שתי תחנות לפי שעת יציאה, מעשיר את הנתונים בגשם היסטורי מ־Open-Meteo, ומסרב לבחור מנצח כשאין מספיק ראיות.
+- **בדיקות ו־CI:** מעל 210 בדיקות Python, 30 בדיקות לאפליקציית הנייד, Ruff ושש משימות ב־GitHub Actions.
 
 [הדגמה: קו 71 מול קו 83](#featured-demo) · [להוראות ההרצה](#quick-start) · [למבנה הפרויקט](#project-structure) · [לארכיטקטורה](#architecture)
 
@@ -26,6 +26,8 @@
 | `07:00-07:59` | כל ימי השירות | **70**/100 | 68/100 | קו 83 עקבי יותר, אבל קו 71 מהיר מעט יותר (בפחות מדקה) בנסיעה האופיינית |
 | `07:00-07:59` | ימי שישי | **73**/100 | 70/100 | אותו שיקול: אמינות (83) מול מהירות אופיינית (71) |
 | `11:00-11:59` | ימי שישי | 42/100 | **45**/100 | **קו 71 מנצח** — הבחירה הנכונה תלויה בשעת היציאה |
+
+[צילום מסך מ־Expo להשוואת קווים 71 ו־83 בשעה 08:00 על סמך 11 ימי שירות משותפים](docs/images/results/route-comparison-71-83.png)
 
 **המערכת אומרת "אין מספיק נתונים" במקום לנחש:**
 
@@ -240,10 +242,10 @@ docker compose --profile batch run --rm --no-deps airflow-scheduler python -m ba
 ```shell
 uv sync --group api                                   # תלויות ה־API (FastAPI, TestClient)
 uv pip install "streamlit>=1.65,<2"                   # לבדיקות ה־UI של הדשבורד (AppTest)
-uv run pytest -q                                      # כ־180 בדיקות Python
+uv run pytest -q                                      # מעל 210 בדיקות Python
 bash scripts/test_spark.sh                            # טרנספורמציות Spark בתוך transit-pipeline/spark:local
 uv run ruff check . && uv run ruff format --check .   # lint ועיצוב
-cd mobile && npm ci && npx tsc --noEmit && npm test -- --runInBand   # 24 בדיקות Jest
+cd mobile && npm ci && npx tsc --noEmit && npm test -- --runInBand   # 30 בדיקות Jest
 uv run pre-commit install                             # בדיקות לפני כל commit (פעם אחת)
 ```
 
@@ -251,11 +253,11 @@ uv run pre-commit install                             # בדיקות לפני כ
 | --- | --- | --- |
 | Streaming ו־Batch | `tests/test_transit.py`, `test_consumers.py`, `test_es_consumer.py`, `test_landing_consumer.py`, `test_es_logging.py`, `test_batch.py`, `test_dashboard.py` | המפיק, הצרכנים וה־DLQ, חילוץ OpenBus, בדיקות האיכות ושאילתות הדשבורד |
 | מנוע ההשוואה והמזג אוויר | `tests/test_comparison.py`, `test_weather.py` | דירוג וציון, כללי ראיות מינימליות, עיגול ושעון קיץ, המרות UTC ושחזור נתוני Open-Meteo |
-| UI ו־API | `tests/test_compare_ui.py`, `tests/test_api.py` | טאבים והדוגמאות ב־Streamlit `AppTest`, וחוזה ה־API ב־FastAPI `TestClient` |
+| UI, API ו־Compose | `tests/test_compare_ui.py`, `tests/test_api.py`, `tests/test_compose_config.py` | טאבים והדוגמאות ב־Streamlit `AppTest`, חוזה ה־API ב־FastAPI `TestClient`, והעברת משתנים/פורטים ב־Compose |
 | Spark | `tests/test_spark_transforms.py` | טרנספורמציות PySpark (Python 3.10 + Java 17) |
 | נייד | `mobile/__tests__/` | לקוח ה־API וממשק ההשוואה (Jest + `tsc`) |
 
-בדיקות ה־API וה־UI מדלגות כשהחבילה החסרה לא מותקנת, ולכן ההתקנות שלמעלה נחוצות להרצה מלאה. GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) מריץ על כל Pull Request חמש משימות: lint, עיצוב, בדיקות יחידה ואימות `docker-compose.yml` (`lint-and-test`), בדיקות Spark עם Java 17 (`spark-transforms`), `api-tests`, `dashboard-ui-tests` ו־`mobile-tests` (Node 20).
+בדיקות ה־API וה־UI מדלגות כשהחבילה החסרה לא מותקנת, ולכן ההתקנות שלמעלה נחוצות להרצה מלאה. GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) מריץ על כל Pull Request שש משימות: lint, עיצוב, בדיקות יחידה ואימות `docker-compose.yml` כולל דריסת משתני סביבה (`lint-and-test`), בדיקות Spark עם Java 17 (`spark-transforms`), `api-tests`, `dashboard-ui-tests`, `mobile-tests` (Node 20) ובדיקת עשן משולבת `e2e-api-mobile-smoke`.
 
 ### עצירה
 
@@ -273,7 +275,7 @@ docker compose stop
 | `spark-streaming` | `transit.buses` | Spark checkpoint | Elasticsearch: `transit-line-speed` | שילוב של `line_ref` ו־`window_start` |
 | `landing-sink` | `transit.buses` | `transit-landing-sink` | `data/landing/topic=.../dt=.../hour=.../` | טווח offsets בשם הקובץ |
 
-- **המפיק (`bus-producer`)** — [`transit/bus_producer.py`](transit/bus_producer.py) מבקש מ־OpenBus דיווחי מיקום (`BUS_LIMIT`, ברירת מחדל 150 ידנית / 500 ב־Docker) מחלון של 15 דקות שמסתיים חמש דקות לפני ההרצה. הוא משלים פרטי קו מ־GTFS בקבוצות של 50 קווים עם מטמון פנימי ושמות מפעילים מ־`agency_name` (עם מילון גיבוי), ומדלג על רשומות ללא קואורדינטות. `traffic_status` נגזר מהמהירות בלבד: מהירות אפס או חסרה מסווגת כ־`STOPPED`, מהירות חיובית מתחת ל־15 כ־`CONGESTED` ומהירות של 15 ומעלה כ־`FLOWING`.
+- **המפיק (`bus-producer`)** — [`transit/bus_producer.py`](transit/bus_producer.py) מבקש מ־OpenBus דיווחי מיקום (`BUS_LIMIT`, ברירת מחדל 150 ידנית / 500 ב־Docker) מחלון של 15 דקות שמסתיים חמש דקות לפני ההרצה. הוא משלים פרטי קו מ־GTFS בקבוצות של 50 קווים עם מטמון פנימי ושמות מפעילים מ־`agency_name` (עם מילון גיבוי), מאמת `event_id` ו־`timestamp`, ומדלג על רשומות ללא קואורדינטות. `traffic_status` נגזר מהמהירות: מהירות חסרה נשמרת כ־`None` ומסווגת כ־`UNKNOWN`, אפס כ־`STOPPED`, מהירות חיובית מתחת ל־15 כ־`CONGESTED` ומהירות של 15 ומעלה כ־`FLOWING`.
 - **כתיבה ל־Elasticsearch (`es-sink`)** — [`es_consumer.py`](es_consumer.py) שולח בקשת Bulk כשהצטברו 50 הודעות או כשחלפו כשתי שניות ויש הודעות ממתינות. כתיבה חוזרת עם אותו מזהה מעדכנת את המסמך הקיים, ולכן מספר המסמכים עשוי להיות קטן ממספר ההודעות שנשלחו.
 - **חלונות זמן ב־Spark (`spark-streaming`)** — [`spark_jobs/streaming_line_speed.py`](spark_jobs/streaming_line_speed.py) צורך מ־`transit.buses`, מפעיל watermark של 20 דקות ומחשב אגרגציות בחלונות של 5 דקות לכל קו אל `transit-line-speed`.
 - **Landing zone (`landing-sink`)** — [`landing_consumer.py`](landing_consumer.py) שומר כל הודעה כפי שהגיעה לקובץ NDJSON תחת `data/landing/topic=<topic>/dt=<date>/hour=<hour>/`, בקבוצת צרכנים נפרדת (`transit-landing-sink`). הכתיבה אטומית וה־offsets נשמרים רק אחריה, כך ששכבת ה־Batch יכולה להיבנות מחדש מההיסטוריה הגולמית.
@@ -289,13 +291,13 @@ transit-pipeline/
 ├── batch/                   # שליפת GTFS/SIRI מ־OpenBus, MongoDB, בדיקות איכות (quality.py) ומזג אוויר (weather.py)
 ├── dags/                    # Airflow: transit_daily_batch.py ו־transit_weather.py
 ├── spark_jobs/              # PySpark Batch ETL, טרנספורמציות ו־Spark Structured Streaming
-├── dashboard/               # Streamlit בעברית: app.py, data.py ומנוע ההשוואה (comparison.py, comparison_examples.py)
+├── dashboard/               # Streamlit בעברית: app.py, compare_ui.py, data.py ומנוע ההשוואה (comparison.py, comparison_examples.py)
 ├── api/                     # FastAPI לקריאה בלבד: main.py, schemas.py
 ├── mobile/                  # אפליקציית Expo Router (TypeScript): app/, src/, __tests__/
-├── scripts/                 # test_spark.sh וניתוח ביצועים (perf_report.py)
+├── scripts/                 # test_spark.sh, ניתוח ביצועים (perf_report.py) ובדיקת עשן (smoke_mobile.py)
 ├── docker/                  # Dockerfiles (stream, spark, dashboard, api), אתחול PostgreSQL (dwh_schema.sql, weather.sql) ו־MongoDB
-├── tests/                   # בדיקות pytest: streaming, batch, comparison, weather, API, UI ו־Spark
-├── docs/                    # results.md, performance.md, security.md ותמונות הדשבורד והמובייל
+├── tests/                   # בדיקות pytest: streaming, batch, comparison, weather, API, UI, Compose ו־Spark
+├── docs/                    # results.md, run_manifest.json, performance.md, security.md ותמונות הדשבורד והמובייל
 ├── es_consumer.py           # צרכן Kafka → Elasticsearch (at-least-once + DLQ)
 ├── landing_consumer.py      # צרכן Kafka → NDJSON Landing Zone
 ├── setup_es.py              # יצירת אינדקסים ומיפויי geo_point ב־Elasticsearch
@@ -314,49 +316,56 @@ transit-pipeline/
 - **רמת תחנה:** חישוב איחור הגעה בפועל לכל תחנה (`gtfs_ride_stops` מול `siri_ride_stops`), אחוזון `P90` ושיעור עמידה בזמנים (עד 5 דק' איחור).
 
 ```mermaid
-flowchart LR
-    subgraph sources["OpenBus Stride API"]
-        SIRI[SIRI vehicle locations]
-        PLAN[GTFS rides + stops + routes]
-        ACT[SIRI rides + stops]
-    end
-
-    subgraph streaming["Streaming path"]
-        Prod[bus-producer<br/>every 60s] --> Kafka[(Kafka KRaft<br/>transit.buses)]
-        Kafka --> ESsink[es-sink<br/>at-least-once + DLQ]
-        Kafka --> SparkS[Spark Structured Streaming<br/>5-min line windows]
-        Kafka --> Land[landing-sink<br/>raw NDJSON]
+---
+title: Israel Transit Data Pipeline
+---
+flowchart TB
+    subgraph streaming["Live streaming"]
+        SIRI[OpenBus Stride API<br/>SIRI vehicle locations] --> Prod[bus-producer<br/>Every 60 seconds]
+        Prod --> Kafka[(Kafka KRaft<br/>transit.buses)]
+        Kafka --> ESsink[es-sink<br/>At-least-once + DLQ]
+        Kafka --> SparkS[Spark Structured Streaming<br/>5-minute windows per line]
+        Kafka --> Land[landing-sink<br/>Raw NDJSON]
         ESsink --> ES[(Elasticsearch)]
         SparkS --> ES
-        ES --> Kibana[Kibana maps + logs]
+        ES ---> Kibana[Kibana<br/>Maps and logs]
     end
 
-    subgraph batch["Batch path - Airflow DAG, daily at 07:00 IST"]
-        Land --> Mongo[(MongoDB raw zone)]
-        PLAN --> Mongo
-        ACT --> Mongo
-        Mongo --> SparkB[PySpark batch ETL]
-        SparkB --> MinIO[(MinIO lake<br/>Parquet silver/gold)]
-        SparkB --> PG[(PostgreSQL<br/>star schema + views)]
+    subgraph batch["Daily batch"]
+        Plan[OpenBus Stride API<br/>GTFS routes, rides and stops<br/>SIRI rides and stops] --> Daily[Airflow<br/>Daily at 07:00 Israel time]
+        Daily ----> Mongo[(MongoDB<br/>Raw transit data)]
+        Land --> Mongo
+        Mongo --> SparkB[PySpark batch ETL<br/>Match GTFS and SIRI]
+        SparkB --> MinIO[(MinIO<br/>Silver and gold Parquet)]
+        SparkB --> PG[(PostgreSQL<br/>Star schema and views)]
         PG --> DQ[8 data quality checks]
     end
 
-    subgraph compare["Scenario C - route comparison"]
-        Meteo[Open-Meteo archive + forecast] --> Wx[(PostgreSQL weather_hour<br/>Airflow transit_weather DAGs)]
-        PG --> Engine[dashboard/comparison.py<br/>shared Python engine]
-        Wx --> Engine
-        Engine --> Api[FastAPI<br/>127.0.0.1:8000]
-        Api --> Expo[Expo mobile app<br/>HE/EN]
+    subgraph weather["Optional weather data"]
+        Meteo[Open-Meteo<br/>Archive and forecast] --> Air[Airflow weather DAGs<br/>Daily archive<br/>Hourly forecast]
+        Air ----> Snap[(MongoDB<br/>Weather snapshots)]
+        Snap ---> Wx[(PostgreSQL<br/>weather_hour)]
     end
 
-    subgraph bi["Analytics & BI"]
-        PG -->|analyst_ro| Dash[Streamlit Dashboard<br/>6 tabs + PyDeck maps]
-        Engine --> Dash
-        ES --> Dash
-    end
+    PG --> Engine[Route comparison<br/>Shared Python engine<br/>dashboard/comparison.py]
+    Wx -->|Historical precipitation| Engine
+    Engine --> Dash[Streamlit dashboard<br/>6 tabs and PyDeck maps]
+    Engine --> Api[FastAPI<br/>Read-only API]
+    Api --> Expo[Expo mobile app<br/>Hebrew and English]
+    PG -->|analyst_ro| Dash
+    ES --> Dash
 
-    SIRI --> Prod
+    classDef compute fill:#123d62,stroke:#123d62,color:#fff
+    classDef storage fill:#e7f0ff,stroke:#5080bd,color:#153559
+    classDef product fill:#ccf4ec,stroke:#128476,color:#094d49
+    classDef source fill:#fff1cf,stroke:#ce923a,color:#704513
+    class Engine compute
+    class Kafka,ES,Mongo,PG,MinIO,Wx,Snap storage
+    class Kibana,Dash,Expo product
+    class SIRI,Plan,Meteo source
 ```
+
+להורדת התרשים [בפורמט PNG](docs/images/Architecture.png) · [בפורמט SVG](docs/images/Architecture.svg) · [קוד המקור ב־Mermaid](docs/images/Architecture.mmd)
 
 ### מודל הנתונים ב־PostgreSQL
 

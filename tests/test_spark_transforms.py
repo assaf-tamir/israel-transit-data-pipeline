@@ -186,31 +186,145 @@ def test_fact_ride_keys(rides):
     assert (row.date_key, row.line_key, row.operator_key) == (20261215, 10, 5)
 
 
-def test_streaming_parse_and_windows(spark):
-    def event(event_id, minute, speed, status, line_ref=7):
-        return {
-            "event_id": event_id,
-            "timestamp": f"2026-12-15T10:{minute:02d}:00+00:00",
-            "line_ref": line_ref,
-            "line_number": "7",
-            "operator_name": "Dan",
-            "velocity_kmh": speed,
-            "traffic_status": status,
-            "location": {"lat": 32.0, "lon": 34.0},
-        }
+def _bus_event(
+    event_id,
+    minute,
+    speed,
+    status,
+    *,
+    line_ref=7,
+    line_number="7",
+    operator_name="Dan",
+):
+    return {
+        "event_id": event_id,
+        "timestamp": f"2026-12-15T10:{minute:02d}:00+00:00",
+        "line_ref": line_ref,
+        "line_number": line_number,
+        "operator_name": operator_name,
+        "velocity_kmh": speed,
+        "traffic_status": status,
+        "location": {"lat": 32.0, "lon": 34.0},
+    }
 
+
+def test_streaming_parse_and_windows(spark):
     values = [
-        json.dumps(event("a", 1, 30.0, "FLOWING")),
-        json.dumps(event("b", 3, 0.0, "STOPPED")),
-        json.dumps(event("c", 6, 40.0, "FLOWING")),  # next 5-minute window
-        json.dumps(event("d", 1, 10.0, "CONGESTED", line_ref=None)),  # no line: dropped
+        json.dumps(_bus_event("a", 1, 30.0, "FLOWING")),
+        json.dumps(_bus_event("b", 3, 0.0, "STOPPED")),
+        json.dumps(_bus_event("u", 4, 0.0, "UNKNOWN")),  # excluded from speed & stopped_pct
+        json.dumps(_bus_event("c", 6, 40.0, "FLOWING")),  # next 5-minute window
+        json.dumps(_bus_event("only-unknown", 11, None, "UNKNOWN")),  # 0 known speeds -> NULLs
+        json.dumps(_bus_event("d", 1, 10.0, "CONGESTED", line_ref=None)),  # no line: dropped
+        json.dumps(_bus_event("", 1, 10.0, "CONGESTED")),  # blank event_id: dropped
         "{not json",  # dropped
     ]
     kafka_df = spark.createDataFrame([(v.encode(),) for v in values], "value binary")
     windows = {r.w.start: r for r in tf.line_speed_windows(tf.parse_bus_events(kafka_df)).collect()}
+
     first = windows[datetime(2026, 12, 15, 10, 0)]
-    assert (first.pings, first.avg_speed_kmh, first.stopped_pct) == (2, 15.0, 50.0)
+    assert (first.pings, first.avg_speed_kmh, first.stopped_pct) == (3, 15.0, 50.0)
     assert windows[datetime(2026, 12, 15, 10, 5)].pings == 1
+
+    unknown_only = windows[datetime(2026, 12, 15, 10, 10)]
+    assert unknown_only.pings == 1
+    assert unknown_only.avg_speed_kmh is None
+    assert unknown_only.stopped_pct is None
+
+
+def test_line_speed_windows_dedups_and_merges_label_changes_in_batch(spark):
+    values = [
+        json.dumps(_bus_event("e1", 1, 10.0, "CONGESTED", line_number="7", operator_name="Dan")),
+        json.dumps(_bus_event("e2", 2, 40.0, "FLOWING", line_number="7A", operator_name="Dan New")),
+        # Repeated event_id with updated metadata must not bias mean or double-count.
+        json.dumps(
+            _bus_event("e1", 1, 10.0, "CONGESTED", line_number="7A", operator_name="Dan New")
+        ),
+    ]
+    kafka_df = spark.createDataFrame([(v.encode(),) for v in values], "value binary")
+    rows = tf.line_speed_windows(tf.parse_bus_events(kafka_df)).collect()
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.line_ref == 7
+    assert row.w.start == datetime(2026, 12, 15, 10, 0)
+    assert (row.pings, row.avg_speed_kmh, row.stopped_pct) == (2, 25.0, 0.0)
+    assert (row.line_number, row.operator_name) == ("7A", "Dan New")
+
+
+def test_streaming_dedup_and_metadata_across_microbatches_and_restart(spark, tmp_path):
+    input_dir = tmp_path / "input"
+    checkpoint_dir = tmp_path / "checkpoint"
+    input_dir.mkdir()
+
+    emitted = {}
+
+    def record_batch(batch_df, _batch_id):
+        rows = batch_df.collect()
+        keys = [(r.line_ref, r.w.start) for r in rows]
+        # Stable grouping guarantees at most one row per (line_ref, window) per micro-batch.
+        assert len(keys) == len(set(keys))
+        for row in rows:
+            emitted[(row.line_ref, row.w.start)] = row
+
+    def run_available():
+        stream = spark.readStream.format("text").load(str(input_dir))
+        events = tf.parse_bus_events(stream).withWatermark("ts", "20 minutes")
+        query = (
+            tf.line_speed_windows(events)
+            .writeStream.outputMode("update")
+            .foreachBatch(record_batch)
+            .option("checkpointLocation", str(checkpoint_dir))
+            .trigger(availableNow=True)
+            .start()
+        )
+        query.awaitTermination()
+
+    def write_events(name, events):
+        payload = "\n".join(json.dumps(event) for event in events) + "\n"
+        (input_dir / name).write_text(payload, encoding="utf-8")
+
+    # Micro-batch 1: two reports of 10 and 40 km/h -> 2 observations, 25.0 km/h mean.
+    write_events(
+        "batch_1.ndjson",
+        [
+            _bus_event("e1", 1, 10.0, "CONGESTED", line_number="7", operator_name="Dan"),
+            _bus_event("e2", 2, 40.0, "FLOWING", line_number="7", operator_name="Dan"),
+        ],
+    )
+    run_available()
+    win_1000 = emitted[(7, datetime(2026, 12, 15, 10, 0))]
+    assert (win_1000.pings, win_1000.avg_speed_kmh) == (2, 25.0)
+
+    # Micro-batch 2 (restarted query from the same checkpoint): repeat e1 with updated
+    # route metadata and advance event time to 10:15 (watermark -> 09:55).
+    write_events(
+        "batch_2.ndjson",
+        [
+            _bus_event("e1", 1, 10.0, "CONGESTED", line_number="7A", operator_name="Dan Express"),
+            _bus_event("e_adv", 15, None, "UNKNOWN", line_number="7A", operator_name="Dan Express"),
+        ],
+    )
+    run_available()
+    win_1000 = emitted[(7, datetime(2026, 12, 15, 10, 0))]
+    assert (win_1000.pings, win_1000.avg_speed_kmh) == (2, 25.0)
+    win_1015 = emitted[(7, datetime(2026, 12, 15, 10, 15))]
+    assert win_1015.pings == 1
+    assert win_1015.avg_speed_kmh is None
+    assert win_1015.stopped_pct is None
+
+    # Micro-batch 3 (restarted again): one late-but-valid event (10:04 > watermark 09:55)
+    # with updated metadata joins the same (line_ref, window) without creating a second row.
+    write_events(
+        "batch_3.ndjson",
+        [
+            _bus_event("e3", 4, 25.0, "FLOWING", line_number="7A", operator_name="Dan Express"),
+        ],
+    )
+    run_available()
+    win_1000 = emitted[(7, datetime(2026, 12, 15, 10, 0))]
+    assert (win_1000.pings, win_1000.avg_speed_kmh, win_1000.stopped_pct) == (3, 25.0, 0.0)
+    assert (win_1000.line_number, win_1000.operator_name) == ("7A", "Dan Express")
 
 
 PLANNED_STOPS_COLS = (

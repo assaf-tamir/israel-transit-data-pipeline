@@ -13,10 +13,14 @@
 Step-by-step execution:
     1. Read one service date from MongoDB (filtering pushed down with `$match`).
     2. Build clean Silver DataFrames and write Parquet partitions to MinIO (dynamic
-       partition overwrite replaces only today's date partition).
+       partition overwrite replaces only today's date partition). Stop handling obeys
+       `BATCH_STOP_MAX_LINES`: `<= 0` preserves existing stops across Parquet and Postgres;
+       `> 0` with 0 rows clears that day's stop partitions and Postgres stop rows; `> 0`
+       with rows replaces them.
     3. Write Gold dimensions, facts, and aggregates into Postgres `staging.*` tables.
-    4. Merge `staging.*` into `dwh.*` inside one SQL transaction (upsert dimensions,
-       delete + insert the day's facts) so re-runs are idempotent and failures roll back.
+    4. Merge `staging.*` into `dwh.*` and run `MERGE_QUALITY_CHECKS` inside one SQL
+       transaction so any failed check rolls back before commit, keeping the previous
+       valid day visible to readers.
 
 Usage:
     python -m spark_jobs.batch_etl --date 2026-12-15
@@ -29,18 +33,48 @@ import json
 import logging
 import os
 from datetime import date
+from typing import TYPE_CHECKING
 
 import psycopg2
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
 
-from spark_jobs import transforms as tf
-from spark_jobs.session import build_session, env
+from spark_jobs.warehouse_checks import CHECKS as MERGE_QUALITY_CHECKS
+
+if TYPE_CHECKING:
+    from pyspark.sql import DataFrame, SparkSession
 
 log = logging.getLogger("batch_etl")
 
+
+def env(name: str, default: str) -> str:
+    """Read an environment variable, falling back to `default` when unset."""
+    return os.environ.get(name, default)
+
+
 LAKE = env("LAKE_URI", "s3a://lake")
 RAW_DB = env("MONGO_RAW_DB", "transit_raw")
+
+STOP_ACTION_PRESERVE = "preserve"
+STOP_ACTION_CLEAR = "clear"
+STOP_ACTION_REPLACE = "replace"
+VALID_STOP_ACTIONS = {STOP_ACTION_PRESERVE, STOP_ACTION_CLEAR, STOP_ACTION_REPLACE}
+
+
+def stops_enabled() -> bool:
+    """Return True when stop ETL is enabled (`BATCH_STOP_MAX_LINES > 0`)."""
+    return int(env("BATCH_STOP_MAX_LINES", "10")) > 0
+
+
+def _transforms():
+    from spark_jobs import transforms as tf
+
+    return tf
+
+
+def _spark_functions():
+    from pyspark.sql import functions as F
+
+    return F
+
 
 # Explicit read schemas: MongoDB projects only these fields, and an empty day still
 # yields a DataFrame with the expected columns instead of an inferred empty schema.
@@ -88,6 +122,20 @@ def write_lake(df: DataFrame, path: str, partitions: list[str]) -> None:
     log.info("Lake: wrote %s (partitioned by %s)", path, ", ".join(partitions))
 
 
+def delete_lake_partition(spark: SparkSession, path: str, day: date) -> bool:
+    """Remove a single `service_date=<day>` Parquet partition from the lake if present."""
+    partition_uri = f"{LAKE}/{path}/service_date={day.isoformat()}"
+    hadoop_conf = spark._jsc.hadoopConfiguration()
+    hadoop_path = spark._jvm.org.apache.hadoop.fs.Path(partition_uri)
+    fs = hadoop_path.getFileSystem(hadoop_conf)
+    if fs.exists(hadoop_path):
+        if not fs.delete(hadoop_path, True):
+            raise OSError(f"Failed to clear partition {partition_uri}")
+        log.info("Lake: cleared empty partition %s", partition_uri)
+        return True
+    return False
+
+
 def write_staging(df: DataFrame, table: str) -> None:
     url = (
         f"jdbc:postgresql://{env('DWH_HOST', 'postgres')}:"
@@ -105,11 +153,18 @@ def write_staging(df: DataFrame, table: str) -> None:
     )
 
 
+# Executed inside the same transaction as MERGE_SQL only when stops are enabled
+# (either clearing or replacing stop rows for the service date).
+DELETE_STOPS_SQL = """
+DELETE FROM dwh.agg_stop_daily WHERE date_key = %(dk)s;
+DELETE FROM dwh.fact_ride_stop WHERE date_key = %(dk)s;
+"""
+
 # Staging -> Single-Transaction Upsert/Replace pattern:
 #   1. Upsert dimension rows (preserve real names over placeholders).
-#   2. Delete any existing fact/aggregate rows for this service date.
-#   3. Insert the freshly computed rows from staging.*.
-# Everything runs inside one Postgres transaction so a failure leaves the DWH untouched.
+#   2. Upsert surviving ride rows in place (so preserved `fact_ride_stop` FKs stay valid),
+#      remove rides no longer in this day's scope, and replace `agg_line_daily`.
+#   3. Run MERGE_QUALITY_CHECKS before commit so a violation rolls back everything.
 MERGE_SQL = """
 -- 1. Ensure the calendar row exists in dim_date.
 INSERT INTO dwh.dim_date (date_key, full_date, day_of_week, day_name, is_weekend, month, year)
@@ -138,12 +193,7 @@ ON CONFLICT (line_key) DO UPDATE
       route_direction = coalesce(EXCLUDED.route_direction, dwh.dim_line.route_direction),
       updated_at = now();
 
--- 3. Replace all fact and daily-aggregate rows for this service date (child tables first).
-DELETE FROM dwh.agg_stop_daily WHERE date_key = %(dk)s;
-DELETE FROM dwh.fact_ride_stop WHERE date_key = %(dk)s;
-DELETE FROM dwh.agg_line_daily WHERE date_key = %(dk)s;
-DELETE FROM dwh.fact_ride WHERE date_key = %(dk)s;
-
+-- 3. Replace ride facts and daily line aggregates for this service date.
 INSERT INTO dwh.fact_ride (gtfs_ride_id, date_key, line_key, operator_key, planned_start,
     planned_end, planned_duration_min, planned_start_hour, is_executed, siri_ride_id,
     vehicle_ref, actual_duration_min, duration_delta_min, duration_outlier)
@@ -151,7 +201,29 @@ SELECT gtfs_ride_id, date_key, line_key, operator_key, planned_start, planned_en
        planned_duration_min, planned_start_hour, is_executed, siri_ride_id, vehicle_ref,
        actual_duration_min, duration_delta_min, duration_outlier
 FROM staging.fact_ride
-ON CONFLICT (gtfs_ride_id) DO UPDATE SET date_key = EXCLUDED.date_key;  -- ride ids are global
+ON CONFLICT (gtfs_ride_id) DO UPDATE
+  SET date_key = EXCLUDED.date_key,
+      line_key = EXCLUDED.line_key,
+      operator_key = EXCLUDED.operator_key,
+      planned_start = EXCLUDED.planned_start,
+      planned_end = EXCLUDED.planned_end,
+      planned_duration_min = EXCLUDED.planned_duration_min,
+      planned_start_hour = EXCLUDED.planned_start_hour,
+      is_executed = EXCLUDED.is_executed,
+      siri_ride_id = EXCLUDED.siri_ride_id,
+      vehicle_ref = EXCLUDED.vehicle_ref,
+      actual_duration_min = EXCLUDED.actual_duration_min,
+      duration_delta_min = EXCLUDED.duration_delta_min,
+      duration_outlier = EXCLUDED.duration_outlier,
+      loaded_at = now();
+
+DELETE FROM dwh.fact_ride f
+WHERE f.date_key = %(dk)s
+  AND NOT EXISTS (
+      SELECT 1 FROM staging.fact_ride s WHERE s.gtfs_ride_id = f.gtfs_ride_id
+  );
+
+DELETE FROM dwh.agg_line_daily WHERE date_key = %(dk)s;
 
 INSERT INTO dwh.agg_line_daily (date_key, line_key, operator_key, planned_rides, executed_rides,
     missed_rides, missed_pct, avg_duration_delta_min, gps_pings, avg_speed_kmh, stopped_pct)
@@ -196,8 +268,37 @@ FROM staging.agg_stop_daily;
 """
 
 
-def merge_into_dwh(day: date, *, has_stops: bool = False) -> None:
-    """Promote `staging.*` into `dwh.*` inside one atomic Postgres transaction."""
+def _verify_merge_quality(cursor, dk: int) -> None:
+    """Run `MERGE_QUALITY_CHECKS` inside the open merge transaction; raise on violations."""
+    failures: list[str] = []
+    check_params = {"dk": dk}
+    for name, sql in MERGE_QUALITY_CHECKS:
+        cursor.execute(sql, check_params)
+        violations = int(cursor.fetchone()[0])
+        if violations > 0:
+            log.error("[FAIL] %s: %d violation(s)", name, violations)
+            failures.append(f"{name} ({violations})")
+        else:
+            log.info("[OK] %s: %d violation(s)", name, violations)
+    if failures:
+        raise RuntimeError(
+            f"{len(failures)} warehouse quality check(s) failed before commit: {failures}"
+        )
+
+
+def merge_into_dwh(day: date, *, stop_action: str = STOP_ACTION_CLEAR) -> None:
+    """Promote `staging.*` into `dwh.*` inside one quality-gated Postgres transaction.
+
+    `stop_action` must be one of:
+      - `"preserve"`: leave existing `dwh.fact_ride_stop` and `dwh.agg_stop_daily` untouched.
+      - `"clear"`:    delete existing stop rows for `day` without inserting new ones.
+      - `"replace"`:  delete existing stop rows for `day` and merge fresh `staging.*` stops.
+    """
+    if stop_action not in VALID_STOP_ACTIONS:
+        raise ValueError(
+            f"Unsupported stop_action {stop_action!r}; expected one of {sorted(VALID_STOP_ACTIONS)}"
+        )
+
     conn = psycopg2.connect(
         host=env("DWH_HOST", "postgres"),
         port=int(env("DWH_PORT", "5432")),
@@ -205,19 +306,30 @@ def merge_into_dwh(day: date, *, has_stops: bool = False) -> None:
         user=env("DWH_USER", "etl_writer"),
         password=env("DWH_PASSWORD", ""),
     )
-    params = {"dk": int(day.strftime("%Y%m%d")), "day": day.isoformat()}
+    dk = int(day.strftime("%Y%m%d"))
+    params = {"dk": dk, "day": day.isoformat()}
     try:
-        with conn, conn.cursor() as cursor:
+        with conn.cursor() as cursor:
+            if stop_action in (STOP_ACTION_CLEAR, STOP_ACTION_REPLACE):
+                cursor.execute(DELETE_STOPS_SQL, params)
             cursor.execute(MERGE_SQL, params)
-            if has_stops:
+            if stop_action == STOP_ACTION_REPLACE:
                 cursor.execute(MERGE_STOPS_SQL, params)
+            _verify_merge_quality(cursor, dk)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
-    log.info("DWH: merged service date %s (stops=%s)", day, has_stops)
+    log.info("DWH: merged service date %s (stop_action=%s)", day, stop_action)
 
 
 def _run_rides_pipeline(spark: SparkSession, day: date) -> DataFrame:
     """Transform rides, routes, and GPS pings into Silver/Gold lake + staging tables."""
+    F = _spark_functions()
+    tf = _transforms()
+
     # Rides that have not started yet (when today's partial day is processed) are
     # neither executed nor missed, so exclude them. Has no effect on a completed day.
     planned = read_raw(spark, "gtfs_rides", day, PLANNED_SCHEMA).where(
@@ -256,14 +368,31 @@ def _run_rides_pipeline(spark: SparkSession, day: date) -> DataFrame:
     return rides
 
 
-def _run_stops_pipeline(spark: SparkSession, day: date, rides: DataFrame) -> bool:
-    """Transform stop-level arrival data into Silver/Gold lake + staging tables if present."""
+def _run_stops_pipeline(spark: SparkSession, day: date, rides: DataFrame) -> str:
+    """Apply the stop rerun policy to Silver/Gold Parquet and Postgres staging tables.
+
+    Policy (kept in sync with `batch/cli.py`):
+      - `BATCH_STOP_MAX_LINES <= 0` -> `"preserve"` (leave Parquet & DWH stops untouched)
+      - `BATCH_STOP_MAX_LINES > 0` with 0 rows -> `"clear"` (delete day's stop partitions & DWH)
+      - `BATCH_STOP_MAX_LINES > 0` with rows -> `"replace"` (overwrite Parquet & DWH stops)
+    """
+    if not stops_enabled():
+        log.info(
+            "Stops disabled (BATCH_STOP_MAX_LINES <= 0); preserving existing stop data for %s",
+            day,
+        )
+        return STOP_ACTION_PRESERVE
+
+    tf = _transforms()
     planned_stops = read_raw(spark, "gtfs_ride_stops", day, PLANNED_STOPS_SCHEMA)
     actual_stops = read_raw(spark, "siri_ride_stops", day, ACTUAL_STOPS_SCHEMA)
     ride_stops = tf.silver_ride_stops(planned_stops, actual_stops, rides).cache()
 
     if ride_stops.isEmpty():
-        return False
+        log.info("Stops enabled with 0 rows for %s; clearing stop lake partitions", day)
+        delete_lake_partition(spark, "silver/ride_stops", day)
+        delete_lake_partition(spark, "gold/agg_stop_daily", day)
+        return STOP_ACTION_CLEAR
 
     log.info(
         "Silver stops: %d planned stops, %d observed",
@@ -272,6 +401,7 @@ def _run_stops_pipeline(spark: SparkSession, day: date, rides: DataFrame) -> boo
     )
     write_lake(ride_stops, "silver/ride_stops", ["service_date"])
 
+    F = _spark_functions()
     agg_stops = tf.agg_stop_daily(ride_stops)
     day_col = F.lit(day.isoformat()).cast("date")
     write_lake(
@@ -283,16 +413,18 @@ def _run_stops_pipeline(spark: SparkSession, day: date, rides: DataFrame) -> boo
     write_staging(tf.dim_stop(ride_stops), "dim_stop")
     write_staging(tf.fact_ride_stop(ride_stops), "fact_ride_stop")
     write_staging(agg_stops, "agg_stop_daily")
-    return True
+    return STOP_ACTION_REPLACE
 
 
 def run(day: date) -> None:
     """Run the full Bronze -> Silver -> Gold -> Postgres batch ETL for `day`."""
+    from spark_jobs.session import build_session
+
     spark = build_session(f"transit-batch-etl-{day}")
     try:
         rides = _run_rides_pipeline(spark, day)
-        has_stops = _run_stops_pipeline(spark, day, rides)
-        merge_into_dwh(day, has_stops=has_stops)
+        stop_action = _run_stops_pipeline(spark, day, rides)
+        merge_into_dwh(day, stop_action=stop_action)
     finally:
         spark.stop()
 

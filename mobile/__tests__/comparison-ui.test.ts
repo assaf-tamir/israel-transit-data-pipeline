@@ -7,12 +7,15 @@ import {
   formatHourWindow,
   formatMinutes,
   formatP90Advantage,
+  formatRecommendationHeadline,
   explainDurations,
   formatDurationLimit,
   getStrings,
   formatScore,
   formatTradeoff,
+  isRTL,
   translateReasonCode,
+  type Locale,
 } from "../src/i18n/strings";
 import { ApiClientError } from "../src/lib/api";
 import type {
@@ -614,4 +617,243 @@ describe("ComparisonStore async cancellation, stop swaps, weather fallback, and 
 test("boarding times keep their reading order in Hebrew", () => {
   expect(formatHourWindow(8, 0, "he")).toContain("\u206608:00–08:59\u2069");
   expect(formatHourWindow(8, 0, "en")).toContain("08:00–08:59");
+});
+
+describe("Bilingual complete & sparse example flows (Hebrew and English)", () => {
+  const completeReliable = makeComparisonResponse({
+    source: "demo",
+    fixture: "complete",
+    status: "ok",
+    winner_line_key: 9001,
+    tradeoff: {
+      code: "faster_typical",
+      line_key: 9002,
+      minutes: 3,
+      minutes_exact: 3,
+    },
+    p90_advantage: {
+      line_key: 9001,
+      minutes: 3,
+      minutes_exact: 3,
+    },
+    alternatives: [
+      makeAlternative({
+        line_key: 9001,
+        line_number: "A",
+        score: 86,
+        score_raw: 85.5,
+        p50_min: 14,
+        p90_min: 18,
+      }),
+      makeAlternative({
+        line_key: 9002,
+        line_number: "B",
+        score: 80,
+        score_raw: 80,
+        p50_min: 11,
+        p90_min: 21,
+      }),
+    ],
+  });
+
+  const completeFastest = makeComparisonResponse({
+    source: "demo",
+    fixture: "complete",
+    status: "ok",
+    winner_line_key: 9002,
+    request: { ...makeComparisonResponse().request, preference: "fastest" },
+    tradeoff: {
+      code: "more_consistent",
+      line_key: 9001,
+      points: 6,
+      points_exact: 5.5,
+    },
+    p90_advantage: {
+      line_key: 9001,
+      minutes: 3,
+      minutes_exact: 3,
+    },
+    alternatives: [
+      makeAlternative({
+        line_key: 9002,
+        line_number: "B",
+        score: 80,
+        score_raw: 80,
+        p50_min: 11,
+        p90_min: 21,
+      }),
+      makeAlternative({
+        line_key: 9001,
+        line_number: "A",
+        score: 86,
+        score_raw: 85.5,
+        p50_min: 14,
+        p90_min: 18,
+      }),
+    ],
+  });
+
+  const sparseResponse = makeComparisonResponse({
+    source: "demo",
+    fixture: "sparse",
+    status: "insufficient_evidence",
+    winner_line_key: null,
+    tradeoff: null,
+    p90_advantage: null,
+    shared_dates: ["2026-12-15", "2026-12-18"],
+    reasons: ["too_few_dates", "too_few_destination_samples"],
+    alternatives: [
+      makeAlternative({
+        line_key: 43959,
+        line_number: "71",
+        score: null,
+        score_raw: null,
+        p50_min: null,
+        p90_min: null,
+        valid_pairs: 6,
+      }),
+      makeAlternative({
+        line_key: 43399,
+        line_number: "83",
+        score: null,
+        score_raw: null,
+        p50_min: null,
+        p90_min: null,
+        valid_pairs: 5,
+      }),
+    ],
+  });
+
+  test.each<Locale>(["he", "en"])(
+    "complete flow switches reliable -> A and fastest -> B with localized copy (%s)",
+    async (locale) => {
+      const api: ComparisonApiClient = {
+        discoverCandidates: jest.fn(),
+        compareRoutes: jest.fn(),
+        getExample: jest.fn(async (_name, params) =>
+          params?.preference === "fastest" ? completeFastest : completeReliable
+        ),
+      };
+      const store = new ComparisonStore({ api, initialLocale: locale });
+      const t = getStrings(locale);
+      expect(isRTL(locale)).toBe(locale === "he");
+
+      const rel = await store.loadDemoExample("complete", {
+        preference: "reliable",
+        weather: "all",
+      });
+      expect(rel).not.toBeNull();
+      const vmRel = deriveResultsViewModel(rel!);
+      expect(vmRel.isDemo).toBe(true);
+      expect(vmRel.hasWinner).toBe(true);
+      expect(vmRel.rows.map((r) => r.alternative.line_number)).toEqual(["A", "B"]);
+      expect(vmRel.rows[0].isHighlightedWinner).toBe(true);
+      expect(vmRel.rows[1].isHighlightedWinner).toBe(false);
+
+      const relHeadline = formatRecommendationHeadline("A", "reliable", locale);
+      const relTradeoff = formatTradeoff(rel!.tradeoff, vmRel.lineLabelByKey, locale);
+      const relP90 = formatP90Advantage(rel!.p90_advantage, rel!.alternatives, locale);
+      const aExplain = explainDurations(rel!.alternatives[0], locale);
+
+      if (locale === "he") {
+        expect(relHeadline).toBe("קחו את קו A לעקביות");
+        expect(relTradeoff).toContain("קו B");
+        expect(relP90).toContain("18 דק'");
+        expect(aExplain).toContain("P50");
+        expect(aExplain).toContain("P90");
+        expect(t.demoBadge).toContain("הדגמה");
+      } else {
+        expect(relHeadline).toBe("Take A for consistency");
+        expect(relTradeoff).toBe("B usually saves 3 minutes.");
+        expect(relP90).toContain("18 min");
+        expect(aExplain).toContain("P50");
+        expect(aExplain).toContain("P90");
+        expect(t.demoBadge).toBe("Demo data");
+      }
+
+      const fast = await store.switchPreference("fastest");
+      expect(fast).not.toBeNull();
+      const vmFast = deriveResultsViewModel(fast!);
+      expect(vmFast.rows.map((r) => r.alternative.line_number)).toEqual(["B", "A"]);
+      expect(vmFast.rows[0].isHighlightedWinner).toBe(true);
+      expect(vmFast.rows[1].isHighlightedWinner).toBe(false);
+
+      const fastHeadline = formatRecommendationHeadline("B", "fastest", locale);
+      const fastTradeoff = formatTradeoff(fast!.tradeoff, vmFast.lineLabelByKey, locale);
+      if (locale === "he") {
+        expect(fastHeadline).toBe("קחו את קו B למהירות אופיינית");
+        expect(fastTradeoff).toContain("6");
+      } else {
+        expect(fastHeadline).toBe("Take B for a faster typical trip");
+        expect(fastTradeoff).toBe("A is more consistent by 6 points.");
+      }
+    }
+  );
+
+  test.each<Locale>(["he", "en"])(
+    "sparse flow withholds winner, renders null scores/durations safely, and localizes reasons (%s)",
+    async (locale) => {
+      const api: ComparisonApiClient = {
+        discoverCandidates: jest.fn(),
+        compareRoutes: jest.fn(),
+        getExample: jest.fn().mockResolvedValue(sparseResponse),
+      };
+      const store = new ComparisonStore({ api, initialLocale: locale });
+      const t = getStrings(locale);
+
+      const res = await store.loadDemoExample("sparse", {
+        preference: "reliable",
+        weather: "all",
+      });
+      expect(res).not.toBeNull();
+      const vm = deriveResultsViewModel(res!);
+      expect(vm.isDemo).toBe(true);
+      expect(vm.hasWinner).toBe(false);
+      expect(vm.isTie).toBe(false);
+      expect(vm.rows.every((r) => !r.isHighlightedWinner)).toBe(true);
+
+      for (const alt of res!.alternatives) {
+        expect(formatScore(alt.score, locale)).toBe(
+          locale === "he" ? "אין מספיק תצפיות" : "Too few observations"
+        );
+        expect(formatDurationLimit(alt.p50_min, locale)).toBe("—");
+        expect(formatDurationLimit(alt.p90_min, locale)).toBe("—");
+        expect(explainDurations(alt, locale)).toBeNull();
+      }
+
+      const translatedReasons = res!.reasons.map((code) => translateReasonCode(code, locale));
+      if (locale === "he") {
+        expect(t.insufficientEvidenceHeadline).toContain("אין מספיק נתונים");
+        expect(translatedReasons[0]).toContain("4 תאריכים");
+        expect(translatedReasons[1]).toContain("20 תצפיות");
+      } else {
+        expect(t.insufficientEvidenceHeadline).toContain("Too little evidence");
+        expect(translatedReasons[0]).toContain("4 shared dates");
+        expect(translatedReasons[1]).toContain("20 valid destination");
+      }
+    }
+  );
+
+  test.each<Locale>(["he", "en"])(
+    "demo_disabled 404 sets demoNotice with localized banner copy (%s)",
+    async (locale) => {
+      const api: ComparisonApiClient = {
+        discoverCandidates: jest.fn(),
+        compareRoutes: jest.fn(),
+        getExample: jest.fn().mockRejectedValue(
+          new ApiClientError({
+            kind: "demo_disabled",
+            status: 404,
+            code: "demo_disabled",
+            detail: "Demo examples are disabled.",
+          })
+        ),
+      };
+      const store = new ComparisonStore({ api, initialLocale: locale });
+      const res = await store.loadDemoExample("complete");
+      expect(res).toBeNull();
+      expect(store.getState().demoNotice).toBe("demo_disabled");
+      expect(getStrings(locale).demoDisabledNotice.length).toBeGreaterThan(10);
+    }
+  );
 });

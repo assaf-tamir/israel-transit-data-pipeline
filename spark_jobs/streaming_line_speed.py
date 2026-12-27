@@ -11,11 +11,17 @@ and dashboard views ("which lines are slow right now?").
 
 Key streaming design choices:
     - Event time + 20-minute watermark: OpenBus delivers pings 5-20 minutes late and pulls
-      overlap, so Spark keeps each 5-minute window open for 20 minutes of event time before
-      finalizing and evicting its state.
+      overlap, so Spark deduplicates by `event_id` within the 20-minute watermark and keeps
+      each 5-minute window open for 20 minutes of event time before finalizing and evicting
+      its state.
+    - Stable grouping key (`line_ref`, 5-minute window): display labels (`line_number`,
+      `operator_name`) are aggregated consistently rather than grouped on, so metadata updates
+      never create competing documents for the same Elasticsearch `_id`.
     - Output mode `update` + deterministic document ID (`<line_ref>_<window_start>`): every
       micro-batch sends only the windows that changed, and Elasticsearch overwrites them.
-    - Checkpointing stores Kafka offsets and window state so restarts resume cleanly.
+    - Checkpointing stores Kafka offsets and stateful operator state so restarts resume cleanly.
+      Adding or changing stateful operators (such as event-ID deduplication) requires starting
+      from a fresh checkpoint directory.
 
 The raw per-event index (`transit-buses`) stays with the lightweight Python sink
 (`es_consumer.py`), which handles per-document errors and the DLQ; Spark is used where it
@@ -112,12 +118,15 @@ def main() -> None:
         .option("failOnDataLoss", "false")
         .load()
     )
-    events = tf.parse_bus_events(kafka_stream).withWatermark("ts", "20 minutes")
+    events = tf.parse_bus_events(kafka_stream).withWatermark("ts", tf.DEFAULT_WATERMARK)
     query = (
         tf.line_speed_windows(events)
         .writeStream.outputMode("update")
         .foreachBatch(write_batch)
-        .option("checkpointLocation", env("CHECKPOINT_DIR", "/opt/spark/checkpoints/line_speed"))
+        .option(
+            "checkpointLocation",
+            env("CHECKPOINT_DIR", f"/opt/spark/checkpoints/line_speed_v2/{topic}"),
+        )
         .trigger(processingTime=env("STREAM_TRIGGER", "30 seconds"))
         .start()
     )

@@ -67,6 +67,9 @@ with DAG(
     # Airflow pool of size 1 ensures only one task hits the rate-limited OpenBus API at a time.
     extract = step("extract_plan_actual", "python -m batch.cli extract", pool="openbus_api")
 
+    # spark_batch_etl gates its PostgreSQL commit transactionally with the critical
+    # quality checks (rolling back on violation so readers keep the previous valid day),
+    # and data_quality then audits the committed warehouse state explicitly.
     spark_etl = step(
         "spark_batch_etl",
         "python -m spark_jobs.batch_etl",

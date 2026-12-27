@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -92,9 +93,27 @@ def lookup_route_details(session: requests.Session, line_refs: set[int]) -> dict
     return {ref: _ROUTE_CACHE[ref] for ref in line_refs if ref in _ROUTE_CACHE}
 
 
+def _valid_timestamp(value: object) -> str | None:
+    """Return a trimmed ISO-8601 timestamp string, or None when missing or malformed."""
+    if not isinstance(value, str):
+        return None
+    ts = value.strip()
+    if not ts:
+        return None
+    try:
+        stamp = datetime.fromisoformat(ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return ts[:-1] + "Z" if ts.endswith("z") else ts
+
+
 def classify_speed(velocity: float | None) -> str:
     """Turn a vehicle speed (km/h) into a simple traffic status label."""
-    if not velocity or velocity < 0:
+    if velocity is None:
+        return "UNKNOWN"
+    if velocity <= 0:
         return "STOPPED"
     if velocity < CONGESTED_BELOW_KMH:
         return "CONGESTED"
@@ -102,7 +121,18 @@ def classify_speed(velocity: float | None) -> str:
 
 
 def build_bus_event(bus: dict, route_lookup: dict[int, dict]) -> dict | None:
-    """Convert one SIRI ping into a Kafka event dict, or return None without coordinates."""
+    """Convert one SIRI ping into a Kafka event dict, or return None if invalid."""
+    raw_id = bus.get("id")
+    event_id = "" if raw_id is None else str(raw_id).strip()
+    timestamp = _valid_timestamp(bus.get("recorded_at_time"))
+    if not event_id or timestamp is None:
+        log.warning(
+            "Skipping SIRI ping with invalid event_id=%r or timestamp=%r",
+            raw_id,
+            bus.get("recorded_at_time"),
+        )
+        return None
+
     lat, lon = bus.get("lat"), bus.get("lon")
     if lat is None or lon is None:
         return None
@@ -114,22 +144,28 @@ def build_bus_event(bus: dict, route_lookup: dict[int, dict]) -> dict | None:
         "route_name": "N/A",
     }
     velocity = bus.get("velocity")
+    try:
+        velocity_kmh = float(velocity)
+        if not math.isfinite(velocity_kmh) or velocity_kmh < 0:
+            velocity_kmh = None
+    except (TypeError, ValueError):
+        velocity_kmh = None
     operator_name = route_info.get("agency_name") or OPERATOR_NAMES.get(
         operator_id, f"Operator {operator_id}"
     )
 
     return {
-        "event_id": str(bus.get("id")),
-        "timestamp": bus.get("recorded_at_time"),
+        "event_id": event_id,
+        "timestamp": timestamp,
         "operator_id": operator_id,
         # Join key to GTFS planned rides and SIRI actual rides in the batch layer.
         "line_ref": line_ref,
         "operator_name": str(operator_name),
         "line_number": route_info["line_number"],
         "route_name": route_info["route_name"],
-        "vehicle_id": str(bus.get("siri_ride__vehicle_ref") or bus.get("id")),
-        "velocity_kmh": velocity or 0,
-        "traffic_status": classify_speed(velocity),
+        "vehicle_id": str(bus.get("siri_ride__vehicle_ref") or event_id),
+        "velocity_kmh": velocity_kmh,
+        "traffic_status": classify_speed(velocity_kmh),
         "location": {"lat": float(lat), "lon": float(lon)},
     }
 
@@ -178,12 +214,17 @@ def publish_events(
         # Non-blocking poll triggers delivery callbacks so the internal buffer drains.
         producer.poll(0)
 
-    producer.flush(30)
+    remaining = producer.flush(30)
+    if remaining > 0 or report.failed > 0:
+        raise RuntimeError(
+            f"Kafka delivery incomplete: {report.failed} failed, "
+            f"{remaining} still pending after flush"
+        )
     return skipped
 
 
 def run_producer(limit: int = 150) -> int:
-    """Run one OpenBus -> Kafka pull. Returns the number of events Kafka failed to acknowledge."""
+    """Run one OpenBus -> Kafka pull. Raises RuntimeError if Kafka fails to acknowledge."""
     with http_session() as session:
         raw_buses = fetch_siri_pings(session, limit)
         line_refs = {
@@ -195,7 +236,7 @@ def run_producer(limit: int = 150) -> int:
     skipped = publish_events(make_producer(), raw_buses, route_lookup, report)
 
     log.info(
-        "[OK] Produced %d events to '%s' (skipped without coordinates: %d, failed: %d)",
+        "[OK] Produced %d events to '%s' (skipped: %d, failed: %d)",
         report.delivered,
         config.TRANSIT_TOPIC,
         skipped,

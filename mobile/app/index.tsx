@@ -1,15 +1,8 @@
-import React, { useEffect, useRef, useState } from "react";
-import {
-  ActivityIndicator,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from "react-native";
+import React, { useState } from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { DemoBanner } from "../src/components/DemoBanner";
+import { StopSearchInput } from "../src/components/StopSearchInput";
 import { useComparison } from "../src/context/ComparisonContext";
 import {
   formatHourWindow,
@@ -22,33 +15,7 @@ import {
   translateValidationError,
   WEEKDAY_OPTIONS,
 } from "../src/i18n/strings";
-import { ApiClientError, searchStops } from "../src/lib/api";
-import type {
-  DemoFixtureName,
-  Preference,
-  StopItem,
-  WeatherFilter,
-} from "../src/types/comparison";
-
-interface StopSearchState {
-  query: string;
-  items: StopItem[];
-  nextOffset: number | null;
-  loading: boolean;
-  error: string | null;
-  hasSearched: boolean;
-}
-
-const EMPTY_SEARCH: StopSearchState = {
-  query: "",
-  items: [],
-  nextOffset: null,
-  loading: false,
-  error: null,
-  hasSearched: false,
-};
-
-const STOP_DEBOUNCE_MS = 300;
+import type { DemoFixtureName, Preference, WeatherFilter } from "../src/types/comparison";
 
 export default function CompareScreen() {
   const router = useRouter();
@@ -57,167 +24,10 @@ export default function CompareScreen() {
   const rtl = isRTL(state.locale);
   const { form } = state;
 
-  const [originSearch, setOriginSearch] = useState<StopSearchState>(EMPTY_SEARCH);
-  const [destSearch, setDestSearch] = useState<StopSearchState>(EMPTY_SEARCH);
-
-  const originAbortRef = useRef<AbortController | null>(null);
-  const destAbortRef = useRef<AbortController | null>(null);
-  const originTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const destTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  function cancelSearch(kind: "origin" | "destination") {
-    const timer = kind === "origin" ? originTimerRef : destTimerRef;
-    const request = kind === "origin" ? originAbortRef : destAbortRef;
-    if (timer.current) clearTimeout(timer.current);
-    request.current?.abort();
-    request.current = null;
-  }
-
-  useEffect(() => () => {
-    cancelSearch("origin");
-    cancelSearch("destination");
-  }, []);
-
-  const runStopSearch = async (
-    kind: "origin" | "destination",
-    q: string,
-    offset: number,
-    append: boolean
-  ) => {
-    const trimmed = q.trim();
-    const setSearch = kind === "origin" ? setOriginSearch : setDestSearch;
-    const abortRef = kind === "origin" ? originAbortRef : destAbortRef;
-
-    abortRef.current?.abort();
-
-    if (!trimmed) {
-      setSearch((prev) => ({
-        ...prev,
-        items: [],
-        nextOffset: null,
-        loading: false,
-        error: null,
-        hasSearched: false,
-      }));
-      return;
-    }
-
-    if (kind === "destination" && !form.origin) {
-      return;
-    }
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setSearch((prev) => ({ ...prev, loading: true, error: null }));
-
-    try {
-      const response = await searchStops(
-        {
-          q: trimmed,
-          origin: kind === "destination" ? form.origin?.stop_key : undefined,
-          limit: 5,
-          offset,
-        },
-        { signal: controller.signal }
-      );
-
-      if (abortRef.current !== controller) {
-        return;
-      }
-
-      setSearch((prev) => ({
-        ...prev,
-        items: append ? [...prev.items, ...response.items] : response.items,
-        nextOffset: response.next_offset,
-        loading: false,
-        error: null,
-        hasSearched: true,
-      }));
-    } catch (err) {
-      if (abortRef.current !== controller) {
-        return;
-      }
-      if (err instanceof ApiClientError && err.kind === "aborted") {
-        return;
-      }
-      const message =
-        err instanceof ApiClientError && err.kind === "unavailable"
-          ? t.errorUnavailableBody
-          : err instanceof ApiClientError && err.kind === "timeout"
-            ? t.errorTimeoutBody
-            : t.errorNetworkBody;
-      setSearch((prev) => ({
-        ...prev,
-        loading: false,
-        error: message,
-        hasSearched: true,
-      }));
-    }
-  };
-
-  const handleOriginQueryChange = (text: string) => {
-    cancelSearch("origin");
-    cancelSearch("destination");
-    if (form.origin) store.setOrigin(null);
-    setDestSearch(EMPTY_SEARCH);
-    setOriginSearch({ ...EMPTY_SEARCH, query: text });
-    originTimerRef.current = setTimeout(() => {
-      void runStopSearch("origin", text, 0, false);
-    }, STOP_DEBOUNCE_MS);
-  };
-
-  const handleDestQueryChange = (text: string) => {
-    cancelSearch("destination");
-    if (form.destination) store.setDestination(null);
-    setDestSearch({ ...EMPTY_SEARCH, query: text });
-    destTimerRef.current = setTimeout(() => {
-      void runStopSearch("destination", text, 0, false);
-    }, STOP_DEBOUNCE_MS);
-  };
-
-  const handleSelectOrigin = (stop: StopItem) => {
-    cancelSearch("origin");
-    cancelSearch("destination");
-    store.setOrigin(stop);
-    setOriginSearch({
-      query: `${stop.name} · ${stop.stop_key}`,
-      items: [],
-      nextOffset: null,
-      loading: false,
-      error: null,
-      hasSearched: false,
-    });
-    // Changing origin clears destination and downstream search list.
-    setDestSearch(EMPTY_SEARCH);
-  };
-
-  const handleSelectDestination = (stop: StopItem) => {
-    cancelSearch("destination");
-    store.setDestination(stop);
-    setDestSearch({
-      query: `${stop.name} · ${stop.stop_key}`,
-      items: [],
-      nextOffset: null,
-      loading: false,
-      error: null,
-      hasSearched: false,
-    });
-  };
+  const [stopSyncToken, setStopSyncToken] = useState(0);
 
   const handleSwapStops = async () => {
-    cancelSearch("origin");
-    cancelSearch("destination");
-    const prevOrigin = form.origin;
-    const prevDest = form.destination;
-    setOriginSearch({
-      ...EMPTY_SEARCH,
-      query: prevDest ? `${prevDest.name} · ${prevDest.stop_key}` : "",
-    });
-    setDestSearch({
-      ...EMPTY_SEARCH,
-      query: prevOrigin ? `${prevOrigin.name} · ${prevOrigin.stop_key}` : "",
-    });
+    setStopSyncToken((token) => token + 1);
     await store.swapStops();
   };
 
@@ -247,7 +57,10 @@ export default function CompareScreen() {
   };
 
   const candidatesResp = state.candidatesResponse;
-  const canFindLines = Boolean(form.origin && form.destination) && !state.isLoadingCandidates && !state.isLoadingComparison;
+  const canFindLines =
+    Boolean(form.origin && form.destination) &&
+    !state.isLoadingCandidates &&
+    !state.isLoadingComparison;
   const canCompare =
     Boolean(form.origin && form.destination) &&
     state.selectedLineKeys.length === 2 &&
@@ -267,83 +80,16 @@ export default function CompareScreen() {
       />
 
       {/* Origin Stop */}
-      <View style={styles.section}>
-        <Text style={[styles.sectionLabel, rtl ? styles.textRtl : styles.textLtr]}>
-          {t.originLabel}
-        </Text>
-        <TextInput
-          value={originSearch.query}
-          onChangeText={handleOriginQueryChange}
-          placeholder={t.originPlaceholder}
-          placeholderTextColor="#94a3b8"
-          style={[
-            styles.input,
-            rtl ? styles.textRtl : styles.textLtr,
-            state.fieldErrors.origin ? styles.inputError : null,
-          ]}
-          accessibilityLabel={t.originLabel}
-        />
-        {state.fieldErrors.origin ? (
-          <Text style={[styles.errorText, rtl ? styles.textRtl : styles.textLtr]}>
-            {translateValidationError(state.fieldErrors.origin, "", state.locale)}
-          </Text>
-        ) : null}
-
-        {form.origin ? (
-          <Text style={[styles.selectedStopChip, rtl ? styles.textRtl : styles.textLtr]}>
-            {`${form.origin.name}${form.origin.city ? ` · ${form.origin.city}` : ""} · ${form.origin.stop_key}`}
-          </Text>
-        ) : null}
-
-        {originSearch.loading ? (
-          <View style={[styles.inlineLoading, rtl ? styles.rowRtl : styles.rowLtr]}>
-            <ActivityIndicator size="small" color="#0f766e" />
-            <Text style={styles.mutedText}>{t.searchingStops}</Text>
-          </View>
-        ) : null}
-
-        {originSearch.error ? (
-          <Text style={[styles.errorText, rtl ? styles.textRtl : styles.textLtr]}>
-            {originSearch.error}
-          </Text>
-        ) : null}
-
-        {originSearch.items.length > 0 ? (
-          <View style={styles.resultsList}>
-            {originSearch.items.map((stop) => (
-              <Pressable
-                key={stop.stop_key}
-                onPress={() => handleSelectOrigin(stop)}
-                style={styles.stopRow}
-                accessibilityRole="button"
-                accessibilityLabel={`${stop.name}, ${stop.city}, ${stop.stop_key}`}
-              >
-                <Text style={[styles.stopName, rtl ? styles.textRtl : styles.textLtr]}>
-                  {stop.name}
-                </Text>
-                <Text style={[styles.stopMeta, rtl ? styles.textRtl : styles.textLtr]}>
-                  {`${stop.city ? `${stop.city} · ` : ""}${stop.stop_key}`}
-                </Text>
-              </Pressable>
-            ))}
-            {originSearch.nextOffset !== null ? (
-              <Pressable
-                onPress={() =>
-                  void runStopSearch("origin", originSearch.query, originSearch.nextOffset ?? 0, true)
-                }
-                style={styles.loadMoreButton}
-                accessibilityRole="button"
-              >
-                <Text style={styles.loadMoreText}>{t.loadMoreStops}</Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : originSearch.hasSearched && !originSearch.loading && !originSearch.error ? (
-          <Text style={[styles.mutedText, rtl ? styles.textRtl : styles.textLtr]}>
-            {t.noStopsFound}
-          </Text>
-        ) : null}
-      </View>
+      <StopSearchInput
+        label={t.originLabel}
+        placeholder={t.originPlaceholder}
+        selectedStop={form.origin}
+        fieldErrorCode={state.fieldErrors.origin}
+        locale={state.locale}
+        syncToken={stopSyncToken}
+        onSelectStop={(stop) => store.setOrigin(stop)}
+        onClearStop={() => store.setOrigin(null)}
+      />
 
       {/* Swap Button */}
       <View style={[styles.swapRow, rtl ? styles.rowRtl : styles.rowLtr]}>
@@ -365,90 +111,18 @@ export default function CompareScreen() {
       </View>
 
       {/* Destination Stop (downstream-only) */}
-      <View style={styles.section}>
-        <Text style={[styles.sectionLabel, rtl ? styles.textRtl : styles.textLtr]}>
-          {t.destinationLabel}
-        </Text>
-        <TextInput
-          value={destSearch.query}
-          onChangeText={handleDestQueryChange}
-          editable={Boolean(form.origin)}
-          placeholder={form.origin ? t.destinationPlaceholder : t.destinationNeedsOrigin}
-          placeholderTextColor="#94a3b8"
-          style={[
-            styles.input,
-            !form.origin ? styles.inputDisabled : null,
-            rtl ? styles.textRtl : styles.textLtr,
-            state.fieldErrors.destination ? styles.inputError : null,
-          ]}
-          accessibilityLabel={t.destinationLabel}
-        />
-        {state.fieldErrors.destination ? (
-          <Text style={[styles.errorText, rtl ? styles.textRtl : styles.textLtr]}>
-            {translateValidationError(state.fieldErrors.destination, "", state.locale)}
-          </Text>
-        ) : null}
-
-        {form.destination ? (
-          <Text style={[styles.selectedStopChip, rtl ? styles.textRtl : styles.textLtr]}>
-            {`${form.destination.name}${form.destination.city ? ` · ${form.destination.city}` : ""} · ${form.destination.stop_key}`}
-          </Text>
-        ) : null}
-
-        {destSearch.loading ? (
-          <View style={[styles.inlineLoading, rtl ? styles.rowRtl : styles.rowLtr]}>
-            <ActivityIndicator size="small" color="#0f766e" />
-            <Text style={styles.mutedText}>{t.searchingStops}</Text>
-          </View>
-        ) : null}
-
-        {destSearch.error ? (
-          <Text style={[styles.errorText, rtl ? styles.textRtl : styles.textLtr]}>
-            {destSearch.error}
-          </Text>
-        ) : null}
-
-        {destSearch.items.length > 0 ? (
-          <View style={styles.resultsList}>
-            {destSearch.items.map((stop) => (
-              <Pressable
-                key={stop.stop_key}
-                onPress={() => handleSelectDestination(stop)}
-                style={styles.stopRow}
-                accessibilityRole="button"
-                accessibilityLabel={`${stop.name}, ${stop.city}, ${stop.stop_key}`}
-              >
-                <Text style={[styles.stopName, rtl ? styles.textRtl : styles.textLtr]}>
-                  {stop.name}
-                </Text>
-                <Text style={[styles.stopMeta, rtl ? styles.textRtl : styles.textLtr]}>
-                  {`${stop.city ? `${stop.city} · ` : ""}${stop.stop_key}`}
-                </Text>
-              </Pressable>
-            ))}
-            {destSearch.nextOffset !== null ? (
-              <Pressable
-                onPress={() =>
-                  void runStopSearch(
-                    "destination",
-                    destSearch.query,
-                    destSearch.nextOffset ?? 0,
-                    true
-                  )
-                }
-                style={styles.loadMoreButton}
-                accessibilityRole="button"
-              >
-                <Text style={styles.loadMoreText}>{t.loadMoreStops}</Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : destSearch.hasSearched && !destSearch.loading && !destSearch.error ? (
-          <Text style={[styles.mutedText, rtl ? styles.textRtl : styles.textLtr]}>
-            {t.noStopsFound}
-          </Text>
-        ) : null}
-      </View>
+      <StopSearchInput
+        label={t.destinationLabel}
+        placeholder={form.origin ? t.destinationPlaceholder : t.destinationNeedsOrigin}
+        selectedStop={form.destination}
+        originStopKey={form.origin?.stop_key}
+        disabled={!form.origin}
+        fieldErrorCode={state.fieldErrors.destination}
+        locale={state.locale}
+        syncToken={stopSyncToken}
+        onSelectStop={(stop) => store.setDestination(stop)}
+        onClearStop={() => store.setDestination(null)}
+      />
 
       {/* Weekday Selector */}
       <View style={styles.section}>
@@ -615,7 +289,8 @@ export default function CompareScreen() {
               {t.candidatesSectionTitle}
             </Text>
 
-            {candidatesResp.status === "no_history" || candidatesResp.status === "choose_variant" ? (
+            {candidatesResp.status === "no_history" ||
+            candidatesResp.status === "choose_variant" ? (
               <View>
                 <Text style={[styles.mutedText, rtl ? styles.textRtl : styles.textLtr]}>
                   {candidatesResp.status === "no_history"
@@ -747,10 +422,7 @@ export default function CompareScreen() {
           <Pressable
             onPress={() => void handleRunDemo("complete")}
             disabled={state.isLoadingComparison}
-            style={[
-              styles.demoButton,
-              state.isLoadingComparison ? styles.disabledButton : null,
-            ]}
+            style={[styles.demoButton, state.isLoadingComparison ? styles.disabledButton : null]}
             accessibilityRole="button"
           >
             <Text style={styles.demoButtonText}>{t.demoCompleteLabel}</Text>
@@ -759,10 +431,7 @@ export default function CompareScreen() {
           <Pressable
             onPress={() => void handleRunDemo("sparse")}
             disabled={state.isLoadingComparison}
-            style={[
-              styles.demoButton,
-              state.isLoadingComparison ? styles.disabledButton : null,
-            ]}
+            style={[styles.demoButton, state.isLoadingComparison ? styles.disabledButton : null]}
             accessibilityRole="button"
           >
             <Text style={styles.demoButtonText}>{t.demoSparseLabel}</Text>
@@ -818,51 +487,6 @@ const styles = StyleSheet.create({
     color: "#64748b",
     marginTop: 6,
   },
-  input: {
-    borderWidth: 1,
-    borderColor: "#cbd5e1",
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 15,
-    color: "#0f172a",
-    backgroundColor: "#ffffff",
-  },
-  inputDisabled: {
-    backgroundColor: "#f1f5f9",
-    color: "#94a3b8",
-  },
-  inputError: {
-    borderColor: "#dc2626",
-  },
-  selectedStopChip: {
-    marginTop: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: "#f0fdfa",
-    color: "#115e59",
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  inlineLoading: {
-    alignItems: "center",
-    gap: 8,
-    marginTop: 8,
-  },
-  resultsList: {
-    marginTop: 8,
-    borderWidth: 1,
-    borderColor: "#e2e8f0",
-    borderRadius: 10,
-    overflow: "hidden",
-  },
-  stopRow: {
-    padding: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: "#f1f5f9",
-    backgroundColor: "#ffffff",
-  },
   stopName: {
     fontSize: 14,
     fontWeight: "600",
@@ -872,16 +496,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: "#64748b",
     marginTop: 2,
-  },
-  loadMoreButton: {
-    padding: 10,
-    alignItems: "center",
-    backgroundColor: "#f8fafc",
-  },
-  loadMoreText: {
-    fontSize: 13,
-    fontWeight: "600",
-    color: "#0f766e",
   },
   swapRow: {
     alignItems: "center",
