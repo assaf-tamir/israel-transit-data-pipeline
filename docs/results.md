@@ -61,6 +61,25 @@ Operators and worst lines for 2026-12-20:
 - **The latest day is still being filled.** In the 07:00 run on 2026-12-21, the stop delay for 2026-12-20 came out at −1.7 min. Re-run at 13:00, the same day gave +8.6 min at 34% coverage. Re-run the last day after 1–2 days.
 - **Comparable days need the same lines.** Without `BATCH_LINE_REFS` each day analyses its own busiest lines, so weekday and weekend figures would compare different lines. `python -m batch.cli top-lines --date D` prints a fixed set.
 
+## Route comparison pilot
+
+Verified on 27 December 2026 with the local warehouse. The ordered pair from Azrieli Center (21472) to HaHagana station (20353) covers 13–20 December 2026, all service days, 08:00–08:59 in Israel. Only December 15 and 18 passed coverage for both lines. The API and Streamlit withheld the winner because at least four shared dates are needed.
+
+| Line | Scheduled before filtering | Retained | Valid destination observations | Timed segments |
+|---|---:|---:|---:|---:|
+| 71 | 33 | 8 | 7 | 6 |
+| 83 | 21 | 6 | 6 | 5 |
+
+The [Open-Meteo](https://open-meteo.com/) pilot loaded 264 archive hours and 72 forecast hours for one site. A repeated archive run reused the original Mongo snapshot and retrieval timestamp. PostgreSQL retained one version per hour for that run. All 54 scheduled rides had matched weather. Both shared dates were dry at the selected hour, so the pilot cannot establish a wet-weather effect. Hourly precipitation was grouped as dry below 0.1 mm and wet otherwise, with missing amounts kept separate. Weather data is provided under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+**Synthetic examples.** The complete example ranks A first for consistency (86 against 80) and B first for typical time (11 against 14 minutes). The separate eight-Tuesday weather example gives A dry and wet P90 times of 18 and 23 minutes, and B 21 and 32 minutes. Each bar represents 20 valid segments over four dates. These examples check calculation and display behavior. They do not measure predictive improvement.
+
+![Expo web preview of the synthetic reliability example in Hebrew](images/results/route-comparison-mobile.png)
+
+![Synthetic wet and dry segment times in the sixth Streamlit tab](images/results/route-comparison.png)
+
+The [setup instructions](../README.md#scenario-c-quick-start) cover the Expo and Python clients. The review used Python 3.10 locally and Python 3.12 for the locked API tests. The containers reported FastAPI 0.169.0 and Streamlit 1.69.0. Streamlit 1.65.0 was also tested locally. Expo SDK 52 exported Android, iOS and web bundles. The browser check used the web app at a 390-pixel viewport with local FastAPI and PostgreSQL. Native handset behavior remains unverified.
+
 ## Reproduce
 
 ```bash

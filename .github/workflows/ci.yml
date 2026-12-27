@@ -21,7 +21,9 @@ jobs:
       - name: Unit tests
         run: uv run pytest -q
       - name: Compose file is valid
-        run: docker compose config --quiet
+        run: |
+          docker compose config --quiet
+          docker compose --profile api --profile dashboard config --quiet
 
   spark-transforms:
     # Same Spark / Python / Java versions as the cluster image (docker/Dockerfile.spark).
@@ -38,3 +40,44 @@ jobs:
       - run: uv sync --locked --group spark
       - name: Spark transformation tests
         run: uv run pytest -q -m spark
+
+  api-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked --group api
+      - name: API contract tests
+        run: uv run --locked --group api pytest -q tests/test_api.py
+
+  dashboard-ui-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Install dashboard dependencies
+        run: uv pip install "streamlit>=1.65,<2"
+      - name: Dashboard UI tests
+        run: uv run --no-sync pytest -q tests/test_compare_ui.py
+
+  mobile-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Unit tests
+        run: npm test -- --runInBand

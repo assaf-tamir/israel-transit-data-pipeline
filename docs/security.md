@@ -29,6 +29,20 @@ Hardening that is easy to miss:
 - Secrets come from `.env` (git-ignored); the values in `docker-compose.yml` are dev-only
   defaults. `detect-private-key` runs as a pre-commit hook.
 
+## Comparison services
+
+The opt-in `api` profile publishes FastAPI on host loopback by default. The dashboard and API use `analyst_ro` for transit and weather reads. Only the batch writer provisions site mappings and stores weather hours. The mobile app needs only a public API origin. Never put database or ingestion credentials into `EXPO_PUBLIC_*` values.
+
+Keep `COMPARE_DEMO_ENABLED` off outside a demonstration. Configure `API_CORS_ORIGINS` with the exact browser origins needed for the preview. CORS does not authenticate clients. The development API has no account system. Keep it on a trusted network and add TLS and access controls before exposing it publicly. The container disables Uvicorn access logs. Its middleware logs the matched route template, status, duration and request ID without query strings or request bodies.
+
+Verify the current role and weather permissions through a connection authenticated as the reader. Expect `analyst_ro`, true and false.
+
+```sql
+SELECT current_user,
+       has_table_privilege(current_user, 'dwh.weather_hour', 'SELECT') AS can_read,
+       has_table_privilege(current_user, 'dwh.weather_hour', 'INSERT') AS can_write;
+```
+
 ## Verification (run against the live stack)
 
 ```text

@@ -8,3 +8,14 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 data/
+
+# Mobile (Expo) app
+!mobile/package.json
+!mobile/package-lock.json
+!mobile/tsconfig.json
+!mobile/app.json
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+mobile/.env*
+!mobile/.env.example
