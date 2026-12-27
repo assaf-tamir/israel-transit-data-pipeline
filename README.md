@@ -369,7 +369,7 @@ flowchart TB
 
 ### מודל הנתונים ב־PostgreSQL
 
-כל שורה ב־`dwh.fact_ride` מייצגת נסיעה מתוכננת. המפתח `gtfs_ride_id` מקשר אותה לתחנות שלה ב־`dwh.fact_ride_stop`. בטעינה חוזרת מוחקים את רשומות התחנות לפני הנסיעות, באותה טרנזקציה. הסיכומים היומיים ב־`agg_line_daily` וב־`agg_stop_daily` מזינים את התצוגות `v_operator_daily` ו־`v_stop_delays`. [הגדרות הטבלאות, האילוצים והתצוגות](docker/postgres/sql/dwh_schema.sql)
+כל שורה ב־`dwh.fact_ride` מייצגת נסיעה מתוכננת. המפתח `gtfs_ride_id` מקשר אותה לתחנות שלה ב־`dwh.fact_ride_stop`. בטעינה חוזרת מוחקים את רשומות התחנות לפני הנסיעות, באותה טרנזקציה. הסיכומים היומיים ב־`agg_line_daily` וב־`agg_stop_daily` מזינים את התצוגות `v_operator_daily` ו־`v_stop_delays`, וטבלאות `weather_*` שומרות את נתוני המשקעים השעתיים של Open-Meteo לפי אתר ותחנה. [סכימת המחסן](docker/postgres/sql/dwh_schema.sql) · [סכימת מזג האוויר](docker/postgres/sql/weather.sql)
 
 ```mermaid
 erDiagram
@@ -466,6 +466,25 @@ erDiagram
         numeric late_5m_pct
         timestamptz loaded_at
     }
+    weather_site {
+        text site_key PK
+        double latitude
+        double longitude
+    }
+    stop_weather_site {
+        integer stop_key PK, FK
+        text site_key FK
+    }
+    weather_hour {
+        text site_key PK, FK
+        timestamptz hour_start_utc PK
+        text source_kind PK
+        timestamptz fetched_at PK
+        timestamptz model_run_at
+        numeric precipitation_mm
+        smallint probability_pct
+        text raw_id
+    }
     dim_operator ||--o{ dim_line : "operator_key"
     dim_date ||--o{ fact_ride : "date_key"
     dim_line ||--o{ fact_ride : "line_key"
@@ -482,6 +501,9 @@ erDiagram
     dim_line ||--o{ agg_stop_daily : "line_key"
     dim_operator ||--o{ agg_stop_daily : "operator_key"
     dim_stop ||--o{ agg_stop_daily : "stop_key"
+    dim_stop ||--o| stop_weather_site : "stop_key"
+    weather_site ||--o{ stop_weather_site : "site_key"
+    weather_site ||--o{ weather_hour : "site_key"
 ```
 
 ### רכיבי המערכת
