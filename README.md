@@ -5,10 +5,10 @@
 המערכת עוקבת אחרי אוטובוסים בישראל בזמן אמת ובודקת אם הם נוסעים לפי התכנון. הנתונים מגיעים מ־OpenBus (הסדנא לידע ציבורי), שמספק גם את לוח הזמנים המתוכנן (GTFS) וגם את הנסיעות שבוצעו בפועל (SIRI) ללא צורך במפתח API.
 
 - **ערוץ Streaming:** מיקומי האוטובוסים עוברים דרך Kafka אל Elasticsearch (`transit-buses`) ומוצגים על מפה חיה ב־Kibana. במקביל, Spark Structured Streaming מחשב מהירות ממוצעת ושיעור עצירות לכל קו בחלונות של 5 דקות (`transit-line-speed`), ובודק כברירת מחדל כל 30 שניות אילו חלונות השתנו.
-- **ערוץ Batch:** DAG יומי ב־Airflow אוסף את התכנון ואת הביצוע ל־MongoDB. PySpark מנקה ומחבר ביניהם, שומר Parquet ב־MinIO וטוען Star Schema ל־PostgreSQL. התוצאה: לאילו נסיעות מתוכננות לא נמצא דיווח ביצוע, בכמה הנסיעות ארכו יותר מהמתוכנן ובכמה איחרו האוטובוסים לכל תחנה, לפי קו ומפעיל.
+- **ערוץ Batch:** DAG יומי ב־Airflow אוסף את התכנון ואת הביצוע ל־MongoDB. PySpark מנקה ומחבר ביניהם, שומר Parquet ב־MinIO וטוען Star Schema ל־PostgreSQL. התוצאה: לאילו נסיעות מתוכננות לא נמצא דיווח ביצוע (ללא קביעה אוטומטית שמדובר בביטול), בכמה הנסיעות ארכו יותר מהמתוכנן ובכמה איחרו האוטובוסים לכל תחנה, לפי קו ומפעיל.
 - **דשבורד:** Streamlit בעברית מעל ה־Star Schema (משתמש קריאה בלבד `analyst_ro`) עם מדדי היום, דירוג מפעילים, איחורי תחנות על מפה, מגמות לאורך השבוע, מפה חיה מ־Elasticsearch וטאב שישי להשוואת קווים.
-- **השוואת קווים:** מנוע השוואה אחד בפייתון (ללא תלויות חיצוניות) משרת גם את הדשבורד, גם API ב־FastAPI וגם אפליקציית Expo לנייד. הוא משווה שני קווים ישירים בין אותן שתי תחנות לפי שעת יציאה, מעשיר את הנתונים בגשם היסטורי מ־Open-Meteo, ומסרב לבחור מנצח כשאין מספיק ראיות.
-- **בדיקות ו־CI:** מעל 210 בדיקות Python, 30 בדיקות לאפליקציית הנייד, Ruff ושש משימות ב־GitHub Actions.
+- **השוואת קווים:** מנוע השוואה אחד בפייתון (ללא תלויות חיצוניות) משרת גם את הדשבורד, גם API ב־FastAPI וגם אפליקציית Expo לנייד. הוא משווה שני קווים ישירים בין אותן שתי תחנות לפי שעת יציאה, מעשיר את הנתונים בגשם היסטורי (`source_kind='archive'`) מ־Open-Meteo, ומסרב לבחור מנצח כשאין מספיק ראיות.
+- **בדיקות ו־CI:** `238` בדיקות Python (`225` ללא Spark + `13` בדיקות PySpark), `30` בדיקות Jest למובייל (`268` בדיקות אוטומטיות ייחודיות), Ruff ושש משימות ב־GitHub Actions.
 
 [הדגמה: קו 71 מול קו 83](#featured-demo) · [להוראות ההרצה](#quick-start) · [למבנה הפרויקט](#project-structure) · [לארכיטקטורה](#architecture)
 
@@ -18,7 +18,7 @@
 
 **מודול השוואת הקווים** עונה על שאלה יומיומית אחת בעזרת נתונים מדודים: *מקניון עזריאלי (תחנה `21472`) לתחנת רכבת ההגנה (תחנה `20353`), האם עדיף לקחת את קו 71 או את קו 83 בשעה נתונה?* הדירוג מחושב במקום אחד בלבד — [`dashboard/comparison.py`](dashboard/comparison.py) — כך שטאב 6 ב־Streamlit, שירות ה־FastAPI ואפליקציית ה־Expo מציגים תמיד את אותה התשובה בדיוק.
 
-**תוצאות מדודות על נתוני אמת.** מחסן הנתונים המקומי (`transit_dwh`, כ־86 MB), תאריכי שירות `2026-10-30` עד `2026-12-22`. עבור כלל ימי השירות נמצאו 11 תאריכים משותפים עם כיסוי תחנות תקין לשני הקווים, ו־200 מתוך 200 נסיעות הותאמו לנתוני המשקעים של Open-Meteo.
+**תוצאות מדודות על נתוני אמת (היסטורי).** מחסן הנתונים המקומי (`transit_dwh`, כ־86 MB), סינון מפורש לטווח `2026-10-30` עד `2026-12-22` (ולעומתו צילום המסך [`route-comparison-71-83.png`](docs/images/results/route-comparison-71-83.png) מציג את חלון ברירת המחדל של 84 ימים: `2026-09-30` עד `2026-12-22`; שני הטווחים מכסים את אותם 11 תאריכים משותפים הטעונים במחסן המקומי עם כיסוי תחנות תקין לשני הקווים), ו־200 מתוך 200 נסיעות הותאמו לנתוני המשקעים ההיסטוריים (`source_kind='archive'`) של Open-Meteo.
 
 **ציון אמינות (0–100)** משלב שני מדדים. הראשון הוא שיעור הנסיעות המתוכננות שנמצא להן דיווח ביצוע. השני הוא שיעור ההגעות בזמן מתוך מדידות ההגעה התקינות בתחנת היעד. הגעה נחשבת בזמן בטווח שבין שתי דקות לפני המועד המתוכנן לחמש דקות אחריו. כדי לקבל את הציון מכפילים את שני השיעורים זה בזה וב־100.
 
@@ -31,11 +31,11 @@
 | `07:00-07:59` | ימי שישי | **73**/100 | 70/100 | אותו שיקול: אמינות (83) מול מהירות אופיינית (71) |
 | `11:00-11:59` | ימי שישי | 42/100 | **45**/100 | **קו 71 מנצח** — הבחירה הנכונה תלויה בשעת היציאה |
 
-[צילום מסך מ־Expo להשוואת קווים 71 ו־83 בשעה 08:00 על סמך 11 ימי שירות משותפים](docs/images/results/route-comparison-71-83.png)
+[צילום מסך מ־Expo להשוואת קווים 71 ו־83 בשעה 08:00 על סמך 11 ימי שירות משותפים (חלון ברירת מחדל 84 ימים: 2026-09-30 עד 2026-12-22)](docs/images/results/route-comparison-71-83.png)
 
 **המערכת אומרת "אין מספיק נתונים" במקום לנחש:**
 
-- כדי להכריז על מנצח נדרשים לפחות 4 תאריכים משותפים עם כיסוי תחנות תקין. בשחזור השבועי הראשוני (`13–20` בדצמבר 2026, `08:00-08:59`) רק יומיים עמדו בסף, ולכן המערכת לא המליצה על אף קו. ראו [תוצאות הפיילוט](docs/results.md#route-comparison-pilot).
+- כדי להכריז על מנצח נדרשים לפחות 4 תאריכים משותפים עם כיסוי תחנות תקין. בשחזור השבועי הראשוני (`13–20` בדצמבר 2026, `08:00-08:59`) רק יומיים עמדו בסף, ולכן המערכת לא המליצה על אף קו. ראו [תוצאות הפיילוט](docs/results_v2.md#route-comparison-pilot).
 - ביום ראשון `2026-11-08` כיסוי התחנות במקור של OpenBus עמד על 1%–2% בלבד (`44` מתוך `3,782` ו־`68` מתוך `4,410` עצירות מתוכננות), ולכן נסיעות אלו מסומנות ככיסוי חלקי ואינן נספרות כראיה.
 - בחתכים של מזג אוויר גשום בלבד (`3–4` ימי גשם משותפים) המערכת מחזירה שאין מספיק ראיות עם הפירוט המדויק של מה שחסר (מעט מדי תאריכים גשומים, נסיעות מתוכננות או תצפיות יעד), תוך המשך הצגת התוצאה למזג אוויר יבש באותה השעה.
 
@@ -45,19 +45,19 @@
 - **דוגמה חלקית (`sparse`):** מבנה הפיילוט של תל אביב עם מעט מדי תאריכים משותפים לבחירה.
 - **מזג אוויר (`weather`):** שמונה ימי שלישי (ארבעה יבשים וארבעה גשומים) להדגמת פיצול מזג האוויר (בדשבורד בלבד).
 
-אפשר לפתוח אותן ב־Streamlit ([דוגמה מלאה](http://localhost:8501/?focus=1&view=compare&fixture=complete), ‏[דוגמה חלקית](http://localhost:8501/?focus=1&view=compare&fixture=sparse), ‏[מזג אוויר](http://localhost:8501/?focus=1&view=compare&fixture=weather)), דרך FastAPI (`/v1/examples/complete`, `/v1/examples/sparse`) או באפליקציית Expo (**דוגמה מלאה**). פקודות ההרצה מופיעות ב־[הרצת השוואת הקווים](#scenario-c-quick-start).
+אפשר לפתוח אותן ב־Streamlit ([דוגמה מלאה](http://localhost:8501/?focus=1&view=compare&fixture=complete), ‏[דוגמה חלקית](http://localhost:8501/?focus=1&view=compare&fixture=sparse), ‏[מזג אוויר](http://localhost:8501/?focus=1&view=compare&fixture=weather)), דרך FastAPI (`/v1/examples/complete`, `/v1/examples/sparse`) או באפליקציית Expo (**דוגמה מלאה**). פקודות ההרצה מופיעות ב־[הרצת השוואת הקווים](#route-comparison-quick-start).
 
 ![השוואת זמני מקטע יבשים מול גשומים בדוגמה הסינתטית בטאב השישי ב־Streamlit](docs/images/results/route-comparison.png)
 
 ![תצוגת Expo בדפדפן לדוגמת האמינות הסינתטית בעברית](docs/images/results/route-comparison-mobile.png)
 
-> נתוני מזג האוויר מסופקים על ידי [Open-Meteo](https://open-meteo.com/) ברישיון [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). משקעים שעתיים מסווגים כיבש (מתחת ל־`0.1 mm`) או גשום; ערכים חסרים נשמרים בנפרד. מחסן הנתונים הוא מקומי, כך ששיבוט חדש של הריפו אינו כולל היסטוריה עד לטעינה היסטורית (ראו [הוראות שחזור](docs/results.md#reproduce)), אך דוגמאות ההדגמה עובדות מיד.
+> נתוני מזג האוויר מסופקים על ידי [Open-Meteo](https://open-meteo.com/) ברישיון [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). מנוע ההשוואה משתמש בנתוני ארכיון היסטוריים (`source_kind='archive'`), בעוד קליטת תחזיות (`source_kind='forecast'`) נשמרת בנפרד להרחבות עתידיות. משקעים שעתיים מסווגים כיבש (מתחת ל־`0.1 mm`) או גשום; ערכים חסרים נשמרים בנפרד. מחסן הנתונים הוא מקומי, כך ששיבוט חדש של הריפו אינו כולל היסטוריה עד לטעינה היסטורית (ראו [הוראות שחזור](docs/results_v2.md#reproduce)), אך דוגמאות ההדגמה עובדות מיד.
 
 ## צילום מסך מסביבת העבודה
 
 ### מפת אוטובוסים בישראל
 
-כל נקודה מייצגת דיווח מיקום מ־OpenBus. הצבע מציין את סיווג המהירות. בצילום מוצגים גם פרטי קו 96 של נתיב אקספרס ומהירותו בעת הדיווח.
+כל נקודה מייצגת דיווח מיקום מ־OpenBus. הצבע מציין את סיווג המהירות. בצילום מוצגים גם פרטי קו 96 של נתיב אקספרס ומהירותו בעת הדיווח (לכידה היסטורית מ־Kibana Maps).
 
 ![Israel Live Buses Map](docs/images/buses_map.png)
 
@@ -92,7 +92,7 @@ docker compose up -d
 | שירות | שם קונטיינר | תפקיד |
 | --- | --- | --- |
 | `kafka`, `kafka-ui`, `elasticsearch`, `kibana` | `transit-kafka`, `transit-kafka-ui`, `transit-elasticsearch`, `transit-kibana` | תשתית Streaming וניטור |
-| `setup` | `transit-setup` | חד־פעמי: יוצר את האינדקסים (`transit-buses`, `transit-line-speed`), 3 תצוגות נתונים (`transit-buses`, `transit-line-speed`, `pipeline-logs-*`) ומפת האוטובוסים ב־Kibana ומסתיים |
+| `setup` | `transit-setup` | חד־פעמי: יוצר את האינדקסים (`transit-buses`, `transit-line-speed`, `pipeline-logs`), 3 תצוגות נתונים (`transit-buses`, `transit-line-speed`, ו־`pipeline-logs` בשם התצוגה `Pipeline logs`) ומפת האוטובוסים ב־Kibana ומסתיים |
 | `bus-producer` | `transit-bus-producer` | מושך מ־OpenBus כל 60 שניות (`BUS_INTERVAL_SEC`, `BUS_LIMIT`) |
 | `es-sink` | `transit-es-sink` | Kafka → Elasticsearch (`transit-buses`, קבוצת צרכנים `transit-es-sink`), עבור המפה החיה |
 | `landing-sink` | `transit-landing-sink` | Kafka → `data/landing/` כקובצי NDJSON גולמיים (קבוצת צרכנים `transit-landing-sink`), הקלט של שכבת ה־Batch |
@@ -101,7 +101,7 @@ docker compose up -d
 
 אם פורט 8080 תפוס (למשל על ידי Airflow מקומי), הגדירו ב־`.env` את `KAFKA_UI_PORT=8090`.
 
-<a id="scenario-c-quick-start"></a>
+<a id="route-comparison-quick-start"></a>
 
 ### הרצת השוואת הקווים: API, Expo ו־Open-Meteo
 
@@ -192,7 +192,7 @@ docker compose --profile batch run --rm --no-deps airflow-scheduler python -m ba
    python setup_es.py
    ```
 
-   הסקריפט יוצר את האינדקסים `transit-buses` ו־`transit-line-speed` ומגדיר את `location` כ־`geo_point` להצגה במפה. הודעת `[SKIP]` מציינת שהאינדקס כבר קיים והמיפוי שלו נשאר ללא שינוי.
+   הסקריפט יוצר את האינדקסים `transit-buses`, `transit-line-speed` ו־`pipeline-logs` ומגדיר את `location` כ־`geo_point` להצגה במפה. הודעת `[SKIP]` מציינת שהאינדקס כבר קיים והמיפוי שלו נשאר ללא שינוי.
 
 4. **הזרמת נתונים ל־Kafka והעברתם ל־Elasticsearch**
 
@@ -211,7 +211,7 @@ docker compose --profile batch run --rm --no-deps airflow-scheduler python -m ba
 
    - **Kafka UI** — [http://localhost:8080](http://localhost:8080). באשכול `transit-local` פתחו את `Topics` ובדקו שהגיעו הודעות ל־`transit.buses`.
    - **Elasticsearch** — [http://localhost:9200/_cat/indices?v](http://localhost:9200/_cat/indices?v). לאחר הודעת `Committed` בצרכן בדקו את עמודת `docs.count` באינדקס `transit-buses`. הודעות שלא ניתן לאנדקס (JSON שבור, מזהה חסר, שגיאת מיפוי) לא עוצרות את הצרכן ונשלחות לנושא `pipeline.dlq` יחד עם סיבת הכישלון.
-   - **Kibana** — [http://localhost:5601/app/maps](http://localhost:5601/app/maps). הריצו פעם אחת `python setup_kibana.py` (בהרצה ב־Docker השירות `setup` עושה זאת לבד). הסקריפט יוצר כקוד 3 תצוגות נתונים (`transit-buses`, `transit-line-speed`, `pipeline-logs-*`) ומפה אחת: `Israel Live Buses Map` עם צבע לפי `traffic_status`. אין צורך ליצור מפות ידנית.
+   - **Kibana** — [http://localhost:5601/app/maps](http://localhost:5601/app/maps). הריצו פעם אחת `python setup_kibana.py` (בהרצה ב־Docker השירות `setup` עושה זאת לבד). הסקריפט יוצר כקוד 3 תצוגות נתונים (`transit-buses`, `transit-line-speed`, ו־`pipeline-logs` בשם התצוגה `Pipeline logs`) ומפה אחת: `Israel Live Buses Map` עם צבע לפי `traffic_status`. אין צורך ליצור מפות ידנית.
 
 ### משתני סביבה עיקריים
 
@@ -224,7 +224,7 @@ docker compose --profile batch run --rm --no-deps airflow-scheduler python -m ba
 | `TRANSIT_TOPIC` / `DLQ_TOPIC` | `transit.buses` / `pipeline.dlq` | נושאי Kafka לנתונים ולשגיאות |
 | `CONSUMER_GROUP` / `LANDING_GROUP` | `transit-es-sink` / `transit-landing-sink` | קבוצות הצרכנים ל־Elasticsearch ול־Landing Zone |
 | `ES_URL` | `http://127.0.0.1:9200` | כתובת Elasticsearch |
-| `TRANSIT_INDEX` / `LINE_SPEED_INDEX` | `transit-buses` / `transit-line-speed` | אינדקסי Elasticsearch לדיווחי מיקום ולחלונות Spark |
+| `TRANSIT_INDEX` / `LINE_SPEED_INDEX` / `LOG_INDEX` | `transit-buses` / `transit-line-speed` / `pipeline-logs` | אינדקסי Elasticsearch לדיווחי מיקום, לחלונות Spark וללוגים |
 | `DWH_HOST` / `DWH_PORT` / `DWH_DB` | `127.0.0.1` / `5434` / `transit_dwh` | חיבור אחיד ל־PostgreSQL DWH מ־Batch, Spark והדשבורד (ב־Docker: `postgres:5432`) |
 | `BATCH_MAX_LINES` | `60` | מספר הקווים העמוסים ביותר שנכללים בעיבוד היומי |
 | `COMPARE_DEMO_ENABLED` | `false` | מפעיל את דוגמאות ההדגמה הסינתטיות (`fixture=`, `/v1/examples/*`) |
@@ -248,20 +248,22 @@ docker compose --profile batch run --rm --no-deps airflow-scheduler python -m ba
 ```shell
 uv sync --group api                                   # תלויות ה־API (FastAPI, TestClient)
 uv pip install "streamlit>=1.65,<2"                   # לבדיקות ה־UI של הדשבורד (AppTest)
-uv run pytest -q                                      # מעל 210 בדיקות Python
-bash scripts/test_spark.sh                            # טרנספורמציות Spark בתוך transit-pipeline/spark:local
+uv run pytest -q                                      # 225 בדיקות Python ללא Spark (238 כולל 13 בדיקות PySpark)
+bash scripts/test_spark.sh                            # 13 בדיקות טרנספורמציות Spark בתוך transit-pipeline/spark:local
 uv run ruff check . && uv run ruff format --check .   # lint ועיצוב
 cd mobile && npm ci && npx tsc --noEmit && npm test -- --runInBand   # 30 בדיקות Jest
 uv run pre-commit install                             # בדיקות לפני כל commit (פעם אחת)
 ```
 
+סך הכול קיימות בריפו **`268` בדיקות אוטומטיות ייחודיות**: `238` בדיקות Python (`225` ללא Spark + `13` בדיקות PySpark) ו־`30` בדיקות Jest במובייל.
+
 | חבילה | קבצים | מה נבדק |
 | --- | --- | --- |
 | Streaming ו־Batch | `tests/test_transit.py`, `test_consumers.py`, `test_es_consumer.py`, `test_landing_consumer.py`, `test_es_logging.py`, `test_batch.py`, `test_dashboard.py` | המפיק, הצרכנים וה־DLQ, חילוץ OpenBus, בדיקות האיכות ושאילתות הדשבורד |
 | מנוע ההשוואה והמזג אוויר | `tests/test_comparison.py`, `test_weather.py` | דירוג וציון אמינות, כללי ראיות מינימליות, עיגול ושעון קיץ, המרות UTC ושחזור נתוני Open-Meteo |
-| UI, API ו־Compose | `tests/test_compare_ui.py`, `tests/test_api.py`, `tests/test_compose_config.py` | טאבים והדוגמאות ב־Streamlit `AppTest`, חוזה ה־API ב־FastAPI `TestClient`, והעברת משתנים/פורטים ב־Compose |
-| Spark | `tests/test_spark_transforms.py` | טרנספורמציות PySpark (Python 3.10 + Java 17) |
-| נייד | `mobile/__tests__/` | לקוח ה־API וממשק ההשוואה (Jest + `tsc`) |
+| UI, API ו־Compose | `tests/test_compare_ui.py`, `test_api.py`, `test_compose_config.py` | טאבים והדוגמאות ב־Streamlit `AppTest`, חוזה ה־API ב־FastAPI `TestClient`, והעברת משתנים/פורטים ב־Compose |
+| Spark | `tests/test_spark_transforms.py` | 13 בדיקות טרנספורמציות PySpark (Python 3.10 + Java 17) |
+| נייד | `mobile/__tests__/` | 10 בדיקות לקוח API ו־20 בדיקות ממשק ההשוואה (Jest + `tsc`) |
 
 בדיקות ה־API וה־UI מדלגות כשהחבילה החסרה לא מותקנת, ולכן ההתקנות שלמעלה נחוצות להרצה מלאה. GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) מריץ על כל Pull Request שש משימות: lint, עיצוב, בדיקות יחידה ואימות `docker-compose.yml` כולל דריסת משתני סביבה (`lint-and-test`), בדיקות Spark עם Java 17 (`spark-transforms`), `api-tests`, `dashboard-ui-tests`, `mobile-tests` (Node 20) ובדיקת עשן משולבת `e2e-api-mobile-smoke`.
 
@@ -302,8 +304,8 @@ transit-pipeline/
 ├── mobile/                  # אפליקציית Expo Router (TypeScript): app/, src/, __tests__/
 ├── scripts/                 # test_spark.sh, ניתוח ביצועים (perf_report.py) ובדיקת עשן (smoke_mobile.py)
 ├── docker/                  # Dockerfiles (stream, spark, dashboard, api), אתחול PostgreSQL (dwh_schema.sql, weather.sql) ו־MongoDB
-├── tests/                   # בדיקות pytest: streaming, batch, comparison, weather, API, UI, Compose ו־Spark
-├── docs/                    # results.md, run_manifest.json, performance.md, security.md ותמונות הדשבורד והמובייל
+├── tests/                   # 13 קובצי pytest (238 בדיקות): streaming, batch, comparison, weather, API, UI, Compose ו־Spark
+├── docs/                    # results_v2.md, run_manifest.json, performance.md, security.md ותמונות הדשבורד והמובייל
 ├── es_consumer.py           # צרכן Kafka → Elasticsearch (at-least-once + DLQ)
 ├── landing_consumer.py      # צרכן Kafka → NDJSON Landing Zone
 ├── setup_es.py              # יצירת אינדקסים ומיפויי geo_point ב־Elasticsearch
@@ -318,7 +320,7 @@ transit-pipeline/
 ## 3. ארכיטקטורת המערכת
 
 המערכת בנויה בארכיטקטורת Lambda מלאה (נתיב Streaming בזמן אמת ונתיב Batch יומי) ורצה מקומית ב־Docker Compose. היא מבצעת ניתוח **תכנון מול ביצוע** בתחבורה הציבורית בישראל בשתי רמות פירוט:
-- **רמת נסיעה וקו:** השוואת נסיעות מתוכננות (`GTFS`) מול נסיעות שבוצעו בפועל (`SIRI`), כולל חישוב אחוז נסיעות חסרות וחריגת משך נסיעה.
+- **רמת נסיעה וקו:** השוואת נסיעות מתוכננות (`GTFS`) מול נסיעות שבוצעו בפועל (`SIRI`), כולל חישוב אחוז נסיעות ללא תיעוד ביצוע (העמודה הטכנית ב־DWH: `missed_rides`) וחריגת משך נסיעה.
 - **רמת תחנה:** חישוב איחור הגעה בפועל לכל תחנה (`gtfs_ride_stops` מול `siri_ride_stops`), אחוזון `P90` ושיעור עמידה בזמנים (עד 5 דק' איחור).
 
 ```mermaid
@@ -375,7 +377,7 @@ flowchart TB
 
 ### מודל הנתונים ב־PostgreSQL
 
-כל שורה ב־`dwh.fact_ride` מייצגת נסיעה מתוכננת. המפתח `gtfs_ride_id` מקשר אותה לתחנות שלה ב־`dwh.fact_ride_stop`. בטעינה חוזרת מוחקים את רשומות התחנות לפני הנסיעות, באותה טרנזקציה. הסיכומים היומיים ב־`agg_line_daily` וב־`agg_stop_daily` מזינים את התצוגות `v_operator_daily` ו־`v_stop_delays`, וטבלאות `weather_*` שומרות את נתוני המשקעים השעתיים של Open-Meteo לפי אתר ותחנה. [סכימת המחסן](docker/postgres/sql/dwh_schema.sql) · [סכימת מזג האוויר](docker/postgres/sql/weather.sql)
+כל שורה ב־`dwh.fact_ride` מייצגת נסיעה מתוכננת. המפתח `gtfs_ride_id` מקשר אותה לתחנות שלה ב־`dwh.fact_ride_stop`. בטעינה חוזרת מוחקים את רשומות התחנות לפני הנסיעות, באותה טרנזקציה. הסיכומים היומיים ב־`agg_line_daily` וב־`agg_stop_daily` מזינים את התצוגות `v_operator_daily` ו־`v_stop_delays`, וטבלאות `weather_*` שומרות את נתוני המשקעים השעתיים של Open-Meteo לפי אתר ותחנה. [סכימת המחסן](docker/postgres/sql/dwh_schema.sql) · [סכימת מזג האוויר](docker/postgres/sql/weather.sql) (דיאגרמת ERD מרונדרת מעודכנת: `docs/presentation/DWH-ERD_v2.png`)
 
 ```mermaid
 erDiagram
@@ -524,10 +526,10 @@ erDiagram
 | Orchestration & DQ | Airflow DAG יומי (`07:00` שעון ישראל): `load_pings → extract_plan_actual → spark_batch_etl → data_quality` (8 בדיקות איכות) | [`dags/transit_daily_batch.py`](dags/transit_daily_batch.py), [`batch/quality.py`](batch/quality.py) |
 | BI Dashboard | שש לשוניות בעברית (RTL): מפעילים וקווים, איחורי תחנות, מגמות, פילוח שעתי, מיקומים חיים והשוואת קווים ישירים | [`dashboard/app.py`](dashboard/app.py), [`dashboard/data.py`](dashboard/data.py) |
 | Route comparison | מנוע השוואה משותף (stdlib בלבד): ציון אמינות, חציון ו־P90, כללי ראיות מינימליות ודוגמאות סינתטיות | [`dashboard/comparison.py`](dashboard/comparison.py), [`dashboard/comparison_examples.py`](dashboard/comparison_examples.py) |
-| Weather | העשרה היסטורית ותחזית מ־Open-Meteo (CC BY 4.0) לטבלאות `weather_site`, `stop_weather_site`, `weather_hour` | [`batch/weather.py`](batch/weather.py), [`dags/transit_weather.py`](dags/transit_weather.py), [`weather.sql`](docker/postgres/sql/weather.sql) |
+| Weather | העשרה היסטורית (`source_kind='archive'`, משמשת להשוואה) ותחזית (`source_kind='forecast'`) מ־[Open-Meteo](https://open-meteo.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) לטבלאות `weather_site`, `stop_weather_site`, `weather_hour` | [`batch/weather.py`](batch/weather.py), [`dags/transit_weather.py`](dags/transit_weather.py), [`weather.sql`](docker/postgres/sql/weather.sql) |
 | API | FastAPI לקריאה בלבד (`analyst_ro`), פרופיל Docker `api` | [`api/main.py`](api/main.py), [`api/schemas.py`](api/schemas.py), [`docker/Dockerfile.api`](docker/Dockerfile.api) |
 | Mobile | Expo Router + TypeScript, עברית RTL ואנגלית. ה־UI מציג בלבד ומאציל את כל החישוב ל־API | [`mobile/app/`](mobile/app/), [`mobile/src/`](mobile/src/) |
-| Logs | לוגים מובנים משירותי ה־Python שהוגדרו עם `LOG_TO_ES` נשלחים ל־Elasticsearch (`pipeline-logs-*`) | [`common/es_logging.py`](common/es_logging.py) |
+| Logs | לוגים מובנים משירותי ה־Python שהוגדרו עם `LOG_TO_ES` נשלחים ל־Elasticsearch (`pipeline-logs`) | [`common/es_logging.py`](common/es_logging.py) |
 
 ### מה רואים בדשבורד?
 
@@ -535,7 +537,7 @@ erDiagram
 - **טאב 5** מציג מיקומים מ־`transit-buses` ומדדי מהירות לפי קו מ־`transit-line-speed`. המפיק דוגם מדי דקה. חותמות הזמן של OpenBus עשויות להיות מוקדמות יותר. Spark מחשב חלונות של חמש דקות.
 - **טאב 6 (`⚖️ השוואת קווים`)** משווה שני קווים ישירים בין תחנות לפי שעת יציאה, עם פירוט יבש מול גשום מ־Open-Meteo וקישורי `?focus=1&view=compare`. כשאין מספיק ראיות הוא מציג מה חסר. ראו [הדגמה](#featured-demo).
 - **רענון** מתבצע בהרצה חוזרת של הדשבורד. לחיצה על **רענן נתונים** מנקה את המטמון, שתוקפו 60 שניות לנתונים היסטוריים ו־15 שניות לנתונים חיים.
-- **לוגים** זמינים ב־[Kibana Discover](http://localhost:5601/app/discover). בחרו בתצוגה `Pipeline logs` (`pipeline-logs-*`) ובטווח 15 הדקות האחרונות. לדוגמה, חפשו `service : "es-sink"` והציגו את השדות `@timestamp`, `level`, `service` ו־`message`.
+- **לוגים** זמינים ב־[Kibana Discover](http://localhost:5601/app/discover). בחרו בתצוגה `Pipeline logs` (אינדקס `pipeline-logs`) ובטווח 15 הדקות האחרונות. לדוגמה, חפשו `service : "es-sink"` והציגו את השדות `@timestamp`, `level`, `service` ו־`message`.
 
 ### הרצת שכבת ה־Batch, ה־Spark והדשבורד
 
@@ -551,7 +553,7 @@ docker compose --profile batch --profile spark up -d --build
 | Airflow | http://localhost:8088 | `admin` / `admin` |
 | Spark Master UI | http://localhost:8082 | ניטור ריצות Batch ו־Streaming |
 | MinIO Console | http://localhost:9001 | `minioadmin` / `minioadmin` |
-| Kibana | http://localhost:5601 | מפה חיה (`Israel Live Buses Map`) ולוגים (`pipeline-logs-*`) |
+| Kibana | http://localhost:5601 | מפה חיה (`Israel Live Buses Map`) ולוגים (`pipeline-logs`, שם תצוגה `Pipeline logs`) |
 | FastAPI | http://127.0.0.1:8000/docs | עולה עם הדשבורד או בנפרד בפרופיל `api`. מאזין רק ל־loopback, `/healthz` לבדיקת מצב |
 | Expo web | http://localhost:8081 | רץ על המארח (`npx expo start --web`), לא ב־Docker |
 | Kafka UI | http://localhost:8080 | אשכול `transit-local`, נושאי `transit.buses` ו־`pipeline.dlq` |
@@ -567,7 +569,7 @@ docker compose --profile batch --profile spark up -d --build
 ### דוגמאות שאילתות על ה־DWH (`analyst_ro`)
 
 ```sql
--- דירוג מפעילים יומי (נסיעות חסרות וחריגת משך)
+-- דירוג מפעילים יומי (נסיעות ללא תיעוד ביצוע וחריגת משך; העמודה הטכנית היא missed_rides)
 SELECT operator_name, planned_rides, missed_rides, missed_pct, avg_duration_delta_min
 FROM dwh.v_operator_daily
 WHERE full_date = '2026-12-15'
@@ -584,13 +586,13 @@ LIMIT 10;
 ### אתגרי נתוני אמת שטופלו בפרויקט (OpenBus Stride)
 
 - **זנב לילה ותזמון ריצה:** יום שירות בתחבורה הציבורית בישראל גולש עד ~04:00 בבוקר, ותהליך השידוך הלילי של OpenBus מסתיים לפנות בוקר — לכן ה־DAG תוזמן ל־`07:00` שעון ישראל ונסיעות לילה משויכות נכון ליום השירות.
-- **Fallback לשידוך `route_gtfs_ride_id`:** במהלך Backfill שבועי (`2026-12-13`–`2026-12-19`) התגלה שביום ראשון `2026-12-13` השדה `journey_gtfs_ride_id` במקור הוסט ביום קדימה (מה שגרם ל־`96.37%` נסיעות חסרות שגויות). נוספה ב־PySpark וב־Extractor לוגיקת Fallback ל־`route_gtfs_ride_id` כאשר המזהה הראשי אינו קיים בלוח הזמנים של היום — שהחזירה את היום ל־`4.51%` נסיעות חסרות, בעקביות מלאה עם שאר ימי החול.
+- **Fallback לשידוך `route_gtfs_ride_id`:** במהלך Backfill שבועי (`2026-12-13`–`2026-12-19`) התגלה שביום ראשון `2026-12-13` השדה `journey_gtfs_ride_id` במקור הוסט ביום קדימה (מה שגרם ל־`96.37%` נסיעות ללא התאמה). נוספה ב־PySpark וב־Extractor לוגיקת Fallback ל־`route_gtfs_ride_id` כאשר המזהה הראשי אינו קיים בלוח הזמנים של היום — שהחזירה את היום ל־`4.51%` בריצת הבדיקה הראשונית מאותו שבוע (ובריצת 60 הקווים הקבועה שב־[`docs/results_v2.md`](docs/results_v2.md) השיעור ליום זה הוא `2.84%`).
 - **נסיעות SIRI כפולות:** כשכמה נסיעות SIRI מצביעות על אותה נסיעה מתוכננת, נבחרת זו ששעת היציאה המתוכננת שלה הקרובה ביותר לתכנון (ולא הארוכה ביותר, שהייתה מנפחת את חריגת המשך).
 - **סינון חריגים (Outliers):** חריגות משך קיצוניות ואיחורי תחנה מחוץ לטווח `[-30, 120]` דק' או מעל מרחק GPS של `200m` מהתחנה מסומנים ומסוננים מהממוצעים ונבדקים אוטומטית ב־8 בדיקות האיכות.
 
-תוצאות שבוע מלא (`2026-12-13`–`2026-12-20`) עם צילומי מסך מהדשבורד: [docs/results.md](docs/results.md).
+תוצאות שבוע מלא (`2026-12-13`–`2026-12-20`) והשוואות הקווים מתועדות ב־[docs/results_v2.md](docs/results_v2.md) (צילומי המסך [`trends.png`](docs/images/results/trends.png), [`stops.png`](docs/images/results/stops.png) ו־[`ops.png`](docs/images/results/ops.png) הם לכידות היסטוריות של 5 טאבים מגרסת `9895bff` עם `28,175` נסיעות, טרם הוספת טאב 6 וה־manifest של `28,337`).
 
-ההחלטות התכנוניות מתועדות ב־[NOTES.md](NOTES.md), הביצועים ב־[docs/performance.md](docs/performance.md), והאבטחה ב־[docs/security.md](docs/security.md).
+ההחלטות התכנוניות מתועדות ב־[NOTES_v2.md](NOTES_v2.md), הביצועים ב־[docs/performance.md](docs/performance.md), והאבטחה ב־[docs/security.md](docs/security.md).
 
 ---
 
@@ -624,26 +626,17 @@ LIMIT 10;
 
 ### שלב 6: ויזואליזציה, בונוסים והגשה
 - [x] **דשבורד Streamlit אינטראקטיבי** (6 טאבים בעברית, מפות PyDeck לפי חומרת איחור, והשוואת ימי חול מול סוף שבוע).
-- [x] **ניטור ולוגים מרכזיים** ב־Kibana (`pipeline-logs-*`), מפה כקוד ואינדקס אגרגציות Spark.
+- [x] **ניטור ולוגים מרכזיים** ב־Kibana (`pipeline-logs`, שם תצוגה `Pipeline logs`), מפה כקוד ואינדקס אגרגציות Spark.
 - [x] **Performance Tuning:** אינדקסים (כולל partial index) וניתוחי `EXPLAIN ANALYZE` ב־[docs/performance.md](docs/performance.md).
 - [x] **Security:** הפרדת Roles והרשאות (`analyst_ro` / `etl_writer` ב־PostgreSQL ו־`analyst` / `etl` ב־MongoDB) ב־[docs/security.md](docs/security.md).
-- [x] חבילת בדיקות מלאה (`pytest` + טסטי PySpark ב־Docker + `ruff` ב־GitHub Actions CI).
+- [x] חבילת בדיקות מלאה (`238` בדיקות Python + `30` בדיקות Jest במובייל + `ruff` ב־GitHub Actions CI).
 - [x] הכנת מצגת וצילומי גיבוי להדגמה.
 - [ ] הצגה והדגמה חיה בכיתה.
 
 ### שלב 7: השוואת קווים, מזג אוויר, API ואפליקציית נייד
 - [x] מנוע השוואה משותף ב־Python (`dashboard/comparison.py`) עם כללי ראיות מינימליות ודוגמאות סינתטיות דטרמיניסטיות.
-- [x] העשרת Open-Meteo (ארכיון ותחזית) עם DAGs נפרדים, טבלאות `weather_*` ושיוך נכון של הרישיון CC BY 4.0.
+- [x] העשרת Open-Meteo (ארכיון היסטורי `source_kind='archive'` ותחזית `source_kind='forecast'`) עם DAGs נפרדים, טבלאות `weather_*` ושיוך נכון של הרישיון CC BY 4.0.
 - [x] לשונית שישית בדשבורד, FastAPI לקריאה בלבד (פרופיל `api`) ואפליקציית Expo (עברית RTL ואנגלית).
 - [x] תוצאות אמת מעזריאלי לתחנת ההגנה (קווים 71 ו־83), כולל המקרים שבהם המנוע מסרב לבחור. ראו [הדגמה](#featured-demo).
 - [ ] הרחבות עתידיות: התראות הגעה לפי דד־ליין (על בסיס לוח זמנים עתידי מאומת), נתוני תנועה ולוח שנה/חגים.
 
----
-
-### איך עובדים על הקוד (Git workflow)
-
-- `main` תמיד במצב שעובד. כל שינוי נעשה ב־branch נפרד ונכנס דרך **Pull Request**.
-- על כל Pull Request רץ CI ([`ci.yml`](.github/workflows/ci.yml)) עם lint, עיצוב, בדיקות יחידה, בדיקות Spark ואימות של `docker-compose.yml`. ממזגים רק כשהכול ירוק.
-- לפני commit מריצים `uv run pytest` ו־`uv run ruff check .`. אחרי `uv run pre-commit install`, בדיקות Ruff רצות אוטומטית על קובצי Python שנכללים ב־commit. את `pytest` עדיין מריצים בנפרד.
-- הקוד, ההערות וה־commits כתובים באנגלית. ה־README בעברית.
-- הסודות נמצאים רק ב־`.env`, שלא נכנס ל־git. ב־`.env.example` יש רק ערכי דוגמה.
