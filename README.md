@@ -81,7 +81,7 @@
 COMPOSE_PROFILES=batch,spark
 ```
 
-כך יעלו יחד ערוץ ה־Streaming, שכבת ה־Batch (MongoDB, PostgreSQL, MinIO, Airflow), הדשבורד ו־Spark Streaming. ללא קובץ `.env` או הגדרת פרופילים יעלו רק שירותי הבסיס של ערוץ ה־Streaming. להפעלת הדשבורד והתלויות שלו בלבד אפשר להשתמש בפרופיל `dashboard` (`docker compose --profile dashboard up -d --build dashboard`).
+כך יעלו יחד ערוץ ה־Streaming, שכבת ה־Batch (MongoDB, PostgreSQL, MinIO, Airflow), הדשבורד, שרת ה־API של אפליקציית המובייל ו־Spark Streaming. ללא הגדרת פרופילים יעלו רק שירותי הבסיס של ערוץ ה־Streaming.
 
 ```shell
 docker compose up -d
@@ -107,7 +107,9 @@ docker compose up -d
 
 מריצים מתיקיית השורש. מצב ההדגמה (`COMPARE_DEMO_ENABLED=true`) מגיש דוגמאות סינתטיות ללא נתוני מחסן, והוא כבוי כברירת מחדל.
 
-**1. FastAPI** (פרופיל `api`, מאזין רק ל־`127.0.0.1:8000`, מתחבר ל־PostgreSQL כ־`analyst_ro`):
+**1. FastAPI** עולה אוטומטית עם הדשבורד בפרופילים `dashboard` ו־`batch`. אפשר לבדוק את [זמינות השרת](http://127.0.0.1:8000/healthz). את Expo מפעילים בנפרד לפי שלב 2.
+
+להפעלת ה־API עם PostgreSQL בלבד במצב הדגמה השתמשו בפרופיל `api`:
 
 ```powershell
 $env:COMPARE_DEMO_ENABLED = "true"
@@ -128,7 +130,7 @@ npx expo start --web
 
 הדפדפן ייפתח ב־`http://localhost:8081`. בחרו **דוגמה מלאה** ואז **הנסיעה המהירה ביותר**. לשינוי כתובת ה־API העתיקו את [`mobile/.env.example`](mobile/.env.example) ל־`mobile/.env.local` (`EXPO_PUBLIC_API_URL`, ללא סודות). אם Metro בוחר פורט אחר, עדכנו את `API_CORS_ORIGINS` להתאמה מדויקת והריצו `docker compose --profile api up -d --no-deps api`.
 
-**3. הדשבורד, לשונית 6** (`⚖️ השוואת קווים`):
+**3. הדשבורד, לשונית 6** (`⚖️ השוואת קווים`). הפקודה הבאה מפעילה יחד את Streamlit, שרת ה־API, PostgreSQL ו־Elasticsearch:
 
 ```shell
 docker compose --profile dashboard up -d --build dashboard
@@ -550,7 +552,7 @@ docker compose --profile batch --profile spark up -d --build
 | Spark Master UI | http://localhost:8082 | ניטור ריצות Batch ו־Streaming |
 | MinIO Console | http://localhost:9001 | `minioadmin` / `minioadmin` |
 | Kibana | http://localhost:5601 | מפה חיה (`Israel Live Buses Map`) ולוגים (`pipeline-logs-*`) |
-| FastAPI (פרופיל `api`) | http://127.0.0.1:8000/docs | Swagger של ה־API להשוואת קווים. מאזין רק ל־loopback, `/healthz` לבדיקת מצב |
+| FastAPI | http://127.0.0.1:8000/docs | עולה עם הדשבורד או בנפרד בפרופיל `api`. מאזין רק ל־loopback, `/healthz` לבדיקת מצב |
 | Expo web | http://localhost:8081 | רץ על המארח (`npx expo start --web`), לא ב־Docker |
 | Kafka UI | http://localhost:8080 | אשכול `transit-local`, נושאי `transit.buses` ו־`pipeline.dlq` |
 | PostgreSQL | `localhost:5434`, DB `transit_dwh` | `analyst_ro` (קריאה בלבד) / `etl_writer` |

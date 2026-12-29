@@ -162,11 +162,13 @@ manageable.
   image ships Python 3.8, which is why the `java17` variant is used.
 - **MinIO image**: upstream stopped publishing images on Docker Hub; the community build
   `pgsty/minio` runs the same MinIO server.
-- **Profiles keep the default light**: `docker compose up` = streaming only (~4 GB RAM);
-  `--profile batch` adds Mongo, Postgres, MinIO, Spark, Airflow and the Streamlit
-  dashboard; `--profile spark` adds the streaming job; `--profile dashboard` starts the
-  dashboard with its Postgres and Elasticsearch dependencies. Postgres connection settings
-  are unified as `DWH_HOST`/`DWH_PORT` across batch, Spark, and the dashboard.
+- With no profiles enabled, `docker compose up` runs streaming only (~4 GB RAM).
+  The `batch` profile adds MongoDB, PostgreSQL, MinIO, Spark, Airflow, Streamlit and
+  FastAPI. The `spark` profile adds the streaming job. Running
+  `docker compose --profile dashboard up -d dashboard` starts Streamlit, FastAPI,
+  PostgreSQL and Elasticsearch. Use `docker compose --profile api up -d api` for
+  FastAPI and PostgreSQL alone. Batch, Spark and the dashboard share the PostgreSQL
+  connection settings `DWH_HOST` and `DWH_PORT`.
 - **Logs to Elasticsearch** from a small logging handler (buffered, background thread,
   bounded buffer, drops with one stderr warning if ES is down) rather than a Filebeat
   sidecar: no extra container, and the records keep their structure (service, logger, level).
