@@ -47,6 +47,16 @@ def test_compose_forwards_topic_and_indices_to_all_streaming_and_dashboard_servi
     )
 
 
+def test_dashboard_starts_api_and_api_can_run_alone(services):
+    dashboard = services["dashboard"]
+    api = services["api"]
+    assert "dashboard" in dashboard["profiles"]
+    assert set(dashboard["profiles"]) <= set(api["profiles"])
+    assert "api" in api["profiles"]
+    assert "api" in dashboard["depends_on"]
+    assert "dashboard" not in api["depends_on"]
+
+
 def test_compose_binds_all_published_host_ports_to_loopback(services):
     assert services["api"]["ports"]
     for name, service in services.items():

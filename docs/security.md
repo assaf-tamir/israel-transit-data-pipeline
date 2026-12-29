@@ -31,7 +31,7 @@ Hardening that is easy to miss:
 
 ## Comparison services
 
-The opt-in `api` profile publishes FastAPI on host loopback (`127.0.0.1`) by default, matching all other host-published database and admin ports in [`docker-compose.yml`](../docker-compose.yml) so the local demo stack is not exposed on other network interfaces. The dashboard and API use `analyst_ro` for transit and weather reads. Only the batch writer provisions site mappings and stores weather hours. The mobile app needs only a public API origin. Never put database or ingestion credentials into `EXPO_PUBLIC_*` values.
+The `dashboard` and `batch` profiles start FastAPI with Streamlit. The `api` profile also supports running FastAPI independently. [`docker-compose.yml`](../docker-compose.yml) binds the API port to host loopback (`127.0.0.1`), just like the database and admin ports. The dashboard and API use `analyst_ro` for transit and weather reads. Only the batch writer provisions site mappings and stores weather hours. The mobile app needs only a public API origin. Never put database or ingestion credentials into `EXPO_PUBLIC_*` values.
 
 Keep `COMPARE_DEMO_ENABLED` off outside a demonstration. Configure `API_CORS_ORIGINS` with the exact browser origins needed for the preview. CORS does not authenticate clients. The development API has no account system. Keep it on a trusted network and add TLS and access controls before exposing it publicly. The container disables Uvicorn access logs. Its middleware logs the matched route template, status, duration and request ID without query strings or request bodies.
 
