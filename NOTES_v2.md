@@ -198,4 +198,4 @@ Weather data from [Open-Meteo](https://open-meteo.com/) is ingested separately i
   more precise per-stop view, though SIRI stop observation coverage varies by day and line.
 - The batch analyses the 60 busiest lines per day, not the whole network.
 
-See [README_v2.md](README_v2.md) for setup and [docs/results_v2.md](docs/results_v2.md) for verified dataset results.
+See [README.md](README.md) for setup and [docs/results_v2.md](docs/results_v2.md) for verified dataset results.

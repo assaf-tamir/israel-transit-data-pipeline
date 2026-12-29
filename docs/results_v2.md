@@ -114,7 +114,7 @@ Three deterministic offline fixtures (`complete`, `sparse`, `weather`) execute d
 
 ![Synthetic wet and dry segment times in the sixth Streamlit tab](images/results/route-comparison.png)
 
-The [setup instructions](../README_v2.md#route-comparison-quick-start) cover the Expo and Python clients. During the 27 December 2026 verification run with local FastAPI and PostgreSQL, the environment used Python 3.10 locally and Python 3.12 for API tests; the containers reported FastAPI 0.169.0 and Streamlit 1.69.0 (Streamlit 1.65.0 was also tested locally); Expo SDK 52 exported Android, iOS, and web bundles, and the browser check ran against the web app at a 390-pixel viewport. Native handset behavior remains unverified.
+The [setup instructions](../README.md#route-comparison-quick-start) cover the Expo and Python clients. During the 27 December 2026 verification run with local FastAPI and PostgreSQL, the environment used Python 3.10 locally and Python 3.12 for API tests; the containers reported FastAPI 0.169.0 and Streamlit 1.69.0 (Streamlit 1.65.0 was also tested locally); Expo SDK 52 exported Android, iOS, and web bundles, and the browser check ran against the web app at a 390-pixel viewport. Native handset behavior remains unverified.
 
 ## Reproduce
 
@@ -143,4 +143,4 @@ docker compose --profile dashboard up -d dashboard   # http://127.0.0.1:8501
 The recorded line list reproduces the selection. OpenBus may revise historical
 observations, so rerun totals can differ. For an immediate,
 deterministic demo with an empty warehouse, use the synthetic route-comparison examples
-(`COMPARE_DEMO_ENABLED=true`) in [the route comparison quick start](../README_v2.md#route-comparison-quick-start).
+(`COMPARE_DEMO_ENABLED=true`) in [the route comparison quick start](../README.md#route-comparison-quick-start).
