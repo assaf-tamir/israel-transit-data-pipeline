@@ -57,14 +57,14 @@ explain at the project defense.
   (`common/config.py`), so the same code runs on the host and in Docker.
 - Defaults use `127.0.0.1`, not `localhost`: on Windows `localhost` may resolve to `::1`
   first, and another local process can be listening there.
-- Kibana data views (`transit-buses`, `transit-line-speed`, `pipeline-logs-*`) and the
-  live map (`Israel Live Buses Map`) are created by `setup_kibana.py` (saved-objects
-  import with fixed ids, `overwrite=true`), so dashboards are reproducible and versioned
-  in git.
+- Kibana data views (`transit-buses`, `transit-line-speed`, and `pipeline-logs` with
+  display name `Pipeline logs`) and the live map (`Israel Live Buses Map`) are created
+  by `setup_kibana.py` (saved-objects import with fixed ids, `overwrite=true`), so
+  dashboards are reproducible and versioned in git.
 - Healthchecks on Kafka, Elasticsearch and Kibana; services start only when their
   dependencies are healthy, and `es-sink` waits for the one-shot `setup` to finish.
 
-## 5. Data sources: plan vs. actual
+## 5. Data sources: plan vs. actual & weather
 
 OpenBus (Stride API) exposes both the **plan** (GTFS) and the **actual** service (SIRI),
 which makes a real batch analysis possible, not just a live map:
@@ -85,6 +85,19 @@ indexed and fast, so the actual-rides window is a time range. Stop-level delays
 `fact_ride_stop`, `agg_stop_daily`, and `v_stop_delays` for the Streamlit dashboard while
 scoping extraction to the busiest lines (`BATCH_MAX_LINES`) to keep public API load
 manageable.
+
+**Weather enrichment (`Open-Meteo`, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).**
+Weather data from [Open-Meteo](https://open-meteo.com/) is ingested separately into MongoDB
+(`transit_raw.weather_snapshots`) and `dwh.weather_hour` (`batch/weather.py`, `dags/transit_weather.py`,
+`docker/postgres/sql/weather.sql`) under two distinct `source_kind` streams:
+- **Historical archive (`source_kind='archive'`):** `transit_weather_archive` (daily at `04:15 UTC`)
+  fetches hourly `precipitation` from the Archive API. Route comparison (`dashboard/comparison.py` ->
+  `dashboard/data.py:fetch_optional_weather`) actively uses only `source_kind='archive'` hours,
+  classifying `< 0.1 mm` as `dry`, `>= 0.1 mm` as `wet`, and preserving `None` as `unknown`.
+- **Forecast ingestion (`source_kind='forecast'`):** `transit_weather_forecast` (hourly at `:10 UTC`)
+  fetches `precipitation` and `precipitation_probability` from the Forecast API and append-versions rows
+  by `fetched_at` with an anti-lookahead filter (`AS_OF_FORECAST_SQL`). Forecasts are **not** used in
+  route comparison; they are stored for future as-of prediction extensions.
 
 ## 6. Batch layer (Mongo -> Spark -> MinIO + Postgres)
 
@@ -184,3 +197,5 @@ manageable.
   the real delay. Stop-level arrival delays (`fact_ride_stop` / `agg_stop_daily`) give a
   more precise per-stop view, though SIRI stop observation coverage varies by day and line.
 - The batch analyses the 60 busiest lines per day, not the whole network.
+
+See [README.md](README.md) for setup and [docs/results.md](docs/results.md) for verified dataset results.
